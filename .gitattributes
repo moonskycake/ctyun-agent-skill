@@ -1,0 +1,3 @@
+* text=auto
+cloud-agent/agent.ps1 -text diff
+*.cmd text eol=crlf
