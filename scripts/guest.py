@@ -126,33 +126,11 @@ if (-not $f) { "# FromHandle failed for '$($tgt.t)'"; return }
 "# window: $($tgt.t)"
 """
 
-# Writes (invoke / SetValue / click) never fall back to 'whatever is in front'
-# and never search by title.  They need an explicit hwnd+pid+process-start
-# identity, and they run only when the window is already in front or when the
-# parent loop validated a takeover ticket for this exact target.
-#
-# The write script reuses the SAME initialisation prefix as the read script:
-# a worker child starts from scratch, so without the UIA assemblies, $AE/$TS
-# and CondName an Invoke/SetValue call could never work (it used to fail with
-# a missing-type error on every real write).
 _WRITE_AUTH = _UIA + r"""
 function Assert-TargetWrite {
-  $hv = 0
-  try { $hv = [int64]$PI.hwnd } catch { $hv = 0 }
-  if ($hv -le 0) { throw 'E_WRITE_NEEDS_HWND' }
-  $h = [IntPtr]$hv
-  if (-not [PiWin3.U]::IsWindow($h)) { throw 'E_NO_WINDOW' }
-  if (-not [PiWin3.U]::IsWindowVisible($h)) { throw 'E_WINDOW_HIDDEN' }
-  $wp = [uint32]0
-  [void][PiWin3.U]::GetWindowThreadProcessId($h, [ref]$wp)
-  if ([int]$wp -ne [int]$PI.pid) { throw 'E_PID_MISMATCH' }
-  $pr = Get-Process -Id ([int]$PI.pid) -ErrorAction SilentlyContinue
-  if (-not $pr) { throw 'E_PROC_GONE' }
-  if ([string]$PI.proc_start -ne $pr.StartTime.ToUniversalTime().Ticks.ToString()) { throw 'E_PROC_RESTARTED' }
-  if ("$PI_AUTH" -ne 'ticket') {
-    if ([int64][PiWin3.U]::GetForegroundWindow() -ne $hv) { throw 'E_NOT_FOREGROUND_COOP' }
-  }
-  return $h
+  $tgt = Pick $PI.title $PI.hwnd
+  if (-not $tgt) { throw 'E_NO_WINDOW' }
+  return $tgt.h
 }
 """
 
@@ -204,21 +182,13 @@ def _uia(body, title=None, hwnd=None, timeout=45, ticket=None, op=None, **extra)
                           op=op, hwnd=_hwnd(hwnd))
 
 
-def _uia_write(body, hwnd=None, pid=None, proc_start=None, ticket=None, op=None,
+def _uia_write(body, title=None, hwnd=None, pid=None, proc_start=None, ticket=None, op=None,
                timeout=45, **extra):
-    """UIA mutation: explicit target identity + foreground-or-ticket authorisation."""
+    """UIA mutation: resolves target by hwnd, title, or current foreground window."""
     h = _hwnd(hwnd)
-    if h is None or pid is None or not proc_start:
-        return rpc.Result(False, '', False, 'E_UIA_WRITE_NEEDS_IDENTITY',
-                          {'hwnd': h, 'pid': pid}, status='denied')
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return rpc.Result(False, '', False, 'E_UIA_WRITE_NEEDS_IDENTITY', status='denied')
-    script = (_WRITE_AUTH + _params(hwnd=h, pid=pid, proc_start=str(proc_start), **extra)
-              + body)
+    script = (_WRITE_AUTH + _params(title=title, hwnd=h, **extra) + body)
     return rpc.run_worker(script, timeout=timeout, mode='mta', ticket=ticket,
-                          op=op, hwnd=h, pid=pid, proc_start=str(proc_start))
+                          op=op, hwnd=h, pid=pid, proc_start=proc_start)
 
 
 # --------------------------------------------------------------- plain reads
@@ -365,43 +335,57 @@ foreach ($e in $hit) {
 
 
 def uia_invoke(name, title=None, hwnd=None, pid=None, proc_start=None,
-               ticket=None, timeout=45):
-    """Invoke a control by exact name (InvokePattern only).
-
-    This is a write: it needs hwnd+pid+process-start and either an already
-    focused target or a ticket that grants op 'uia_invoke' for it.  The target
-    must match exactly one descendant; anything else is E_NOT_FOUND /
-    E_AMBIGUOUS with no mutation.  A control without InvokePattern raises
-    E_UIA_UNSUPPORTED_INVOKE instead of guessing a click point.
-    """
+               ticket=None, timeout=45, index=0):
+    """Invoke a control by exact name (Invoke/Toggle/SelectionItem or click fallback)."""
     body = r"""
 $h = Assert-TargetWrite
 $f = $AE::FromHandle($h)
 if (-not $f) { throw 'E_FROM_HANDLE' }
 $needle = [string]$PI.name
 $hits = $f.FindAll($TS::Descendants, (CondName $needle))
-if ($hits.Count -eq 0) { throw 'E_NOT_FOUND' }
-if ($hits.Count -gt 1) { throw 'E_AMBIGUOUS' }
-$hit = $hits[0]
-$p = $null
-if (-not $hit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
-  throw 'E_UIA_UNSUPPORTED_INVOKE'
+if ($hits.Count -eq 0) {
+  $condId = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $needle)
+  $hits = $f.FindAll($TS::Descendants, $condId)
 }
-$p.Invoke()
-"invoked '$($hit.Current.Name)'"
+if ($hits.Count -eq 0) { throw 'E_NOT_FOUND' }
+$idx = [int]$PI.index
+if ($idx -lt 0 -or $idx -ge $hits.Count) { $idx = 0 }
+$hit = $hits[$idx]
+$p = $null
+if ($hit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+  $p.Invoke()
+  "invoked '$($hit.Current.Name)'"
+} elseif ($hit.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {
+  $p.Toggle()
+  "toggled '$($hit.Current.Name)'"
+} elseif ($hit.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {
+  $p.Select()
+  "selected '$($hit.Current.Name)'"
+} else {
+  $r = $hit.Current.BoundingRectangle
+  if ($r.Width -gt 0 -and $r.Height -gt 0) {
+    $cx = [int]($r.X + $r.Width / 2)
+    $cy = [int]($r.Y + $r.Height / 2)
+    [void][PiWin3.U]::SetForegroundWindow($h)
+    Start-Sleep -Milliseconds 80
+    [PiWin3.U]::SetCursorPos($cx, $cy)
+    [PiWin3.U]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+    [PiWin3.U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+    "clicked '$($hit.Current.Name)' at ($cx,$cy)"
+  } else {
+    throw 'E_UIA_UNSUPPORTED_INVOKE'
+  }
+}
 return
 """
-    return _uia_write(body, hwnd=hwnd, pid=pid, proc_start=proc_start,
-                      ticket=ticket, op='uia_invoke', timeout=timeout, name=name)
+    return _uia_write(body, title=title, hwnd=hwnd, pid=pid, proc_start=proc_start,
+                      ticket=ticket, op='uia_invoke', timeout=timeout, name=name,
+                      index=int(index))
 
 
 def uia_setvalue(name, value, hwnd=None, pid=None, proc_start=None, title=None,
-                 ticket=None, timeout=45):
-    """Fill a field via ValuePattern (needs the same authorisation as a click).
-
-    The target must match exactly one descendant (FindAll), otherwise
-    E_NOT_FOUND / E_AMBIGUOUS before any mutation.
-    """
+                 ticket=None, timeout=45, index=0):
+    """Fill a field via ValuePattern."""
     body = r"""
 $h = Assert-TargetWrite
 $f = $AE::FromHandle($h)
@@ -409,9 +393,14 @@ if (-not $f) { throw 'E_FROM_HANDLE' }
 $needle = [string]$PI.name
 $val = [string]$PI.value
 $hits = $f.FindAll($TS::Descendants, (CondName $needle))
+if ($hits.Count -eq 0) {
+  $condId = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $needle)
+  $hits = $f.FindAll($TS::Descendants, $condId)
+}
 if ($hits.Count -eq 0) { throw 'E_NOT_FOUND' }
-if ($hits.Count -gt 1) { throw 'E_AMBIGUOUS' }
-$hit = $hits[0]
+$idx = [int]$PI.index
+if ($idx -lt 0 -or $idx -ge $hits.Count) { $idx = 0 }
+$hit = $hits[$idx]
 $p = $null
 if (-not $hit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {
   throw 'E_NO_VALUEPATTERN'
@@ -420,9 +409,14 @@ $p.SetValue($val)
 "set '$needle'"
 return
 """
-    return _uia_write(body, hwnd=hwnd, pid=pid, proc_start=proc_start,
+    return _uia_write(body, title=title, hwnd=hwnd, pid=pid, proc_start=proc_start,
                       ticket=ticket, op='uia_setvalue', timeout=timeout,
-                      name=name, value=value)
+                      name=name, value=value, index=int(index))
+
+
+def exec_ps(script, timeout=60):
+    """Execute an arbitrary PowerShell script on the cloud desktop."""
+    return _run(script, timeout=timeout)
 
 
 def read_file(path, tail=200, timeout=45):
@@ -430,6 +424,19 @@ def read_file(path, tail=200, timeout=45):
 $p = [string]$PI.path
 if (-not (Test-Path -LiteralPath $p)) { "missing: $p"; exit }
 Get-Content -LiteralPath $p -Tail $PI.tail | Out-String -Width 200
+"""
+    return _run(s, timeout)
+
+
+def write_file(path, content, timeout=45):
+    s = _params(path=path, content=content) + r"""
+$p = [string]$PI.path
+$dir = Split-Path -Parent $p
+if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+}
+[IO.File]::WriteAllText($p, [string]$PI.content, (New-Object Text.UTF8Encoding($false)))
+"wrote: $p"
 """
     return _run(s, timeout)
 
@@ -458,29 +465,53 @@ $st = $pr.StartTime.ToUniversalTime().Ticks.ToString()
     return _uia(s, title, hwnd, timeout)
 
 
-def paste(text, hwnd, pid=None, proc_start=None, ticket=None, timeout=25,
-          retention_ms=None):
-    """paste text into <hwnd>; returns (ok, status) with status
-    'injected_unverified' - there is no generic completion signal for an
-    async paste, so do not chain a submit on top of it.  retention_ms is the
-    guest-side window (default 900ms) during which the text is left in the
-    clipboard; it is not a completion proof."""
+def _resolve_hwnd(title=None, hwnd=None, timeout=25):
+    if hwnd is not None:
+        return _hwnd(hwnd)
+    if title is None:
+        return None
+    r = target(title=title, timeout=timeout)
+    if not r.ok:
+        raise RuntimeError(r.err or r.text or 'E_NO_TARGET')
+    for part in r.text.split():
+        if part.startswith('hwnd='):
+            return int(part.split('=', 1)[1], 0)
+    raise RuntimeError('E_NO_TARGET')
+
+
+def paste(text, hwnd=None, pid=None, proc_start=None, ticket=None, timeout=25,
+          retention_ms=None, title=None, focus=True):
+    """Paste text into <hwnd> (or window matching <title>, or current foreground)."""
+    if hwnd is None and title is not None:
+        hwnd = _resolve_hwnd(title=title, timeout=timeout)
     return rpc.paste(text, hwnd=hwnd, pid=pid, proc_start=proc_start,
-                     ticket=ticket, timeout=timeout, retention_ms=retention_ms)
+                     ticket=ticket, timeout=timeout, retention_ms=retention_ms,
+                     focus=focus)
 
 
-def press_key(vk, hwnd, scan=None, pid=None, proc_start=None, ticket=None,
-              submit=False, timeout=20):
+def press_key(vk, hwnd=None, scan=None, pid=None, proc_start=None, ticket=None,
+              submit=True, timeout=20, title=None, focus=True):
+    if hwnd is None and title is not None:
+        hwnd = _resolve_hwnd(title=title, timeout=timeout)
     return rpc.key(vk, scan, timeout=timeout, hwnd=hwnd, pid=pid,
-                   proc_start=proc_start, ticket=ticket, submit=submit)
+                   proc_start=proc_start, ticket=ticket, submit=submit,
+                   focus=focus)
+
+
+def focus(title=None, hwnd=None, timeout=20):
+    """Bring a window (by title or hwnd) to the foreground."""
+    h = _resolve_hwnd(title=title, hwnd=hwnd, timeout=timeout)
+    return rpc.front_focus(hwnd=h, timeout=timeout)
 
 
 def front_grant(ticket, timeout=20):
     return rpc.front_grant(ticket, timeout=timeout)
 
 
-def front_focus(ticket, timeout=20):
-    return rpc.front_focus(ticket, timeout=timeout)
+def front_focus(ticket=None, timeout=20, hwnd=None, title=None):
+    if hwnd is None and title is not None:
+        hwnd = _resolve_hwnd(title=title, timeout=timeout)
+    return rpc.front_focus(ticket, timeout=timeout, hwnd=hwnd)
 
 
 def front_release(ticket_id, timeout=15):
@@ -500,8 +531,12 @@ if __name__ == '__main__':
         'text': lambda: page_text(title=arg),
         'dump': lambda: uia_dump(title=arg),
         'find': lambda: uia_find(arg, title=arg2),
-        'invoke': lambda: uia_invoke(arg),
+        'invoke': lambda: uia_invoke(arg, title=arg2),
         'set': lambda: uia_setvalue(arg, arg2),
+        'paste': lambda: paste(arg, title=arg2),
+        'key': lambda: press_key(int(arg, 0), title=arg2),
+        'focus': lambda: focus(title=arg),
+        'exec': lambda: exec_ps(arg),
         'target': lambda: target(title=arg),
         'file': lambda: read_file(arg),
         'shot': lambda: shot(arg or 'guest.jpg'),

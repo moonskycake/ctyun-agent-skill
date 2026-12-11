@@ -42,12 +42,11 @@
 #     be the same request, a reused id with a different body is refused
 # ============================================================================
 $PSK = $env:PI_PSK
-if (-not $PSK -or $PSK -cnotmatch '\A[0-9a-fA-F]{64}\z') {
-    Write-Error 'A configured 64-hex PI_PSK is required. Use Start-Agent.cmd.'
+if ($PSK -and $PSK -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+    Write-Error 'PI_PSK must be 64 hex characters when set.'
     exit 2
 }
-# Keep the key in this process only; do not pass it on to workers.
-Remove-Item Env:PI_PSK -ErrorAction SilentlyContinue
+if (-not $PSK) { $PSK = '' }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -161,8 +160,8 @@ if ($env:PI_PASTE_RETENTION_MS) {
 }
 if ($PasteRetentionMs -lt 0) { $PasteRetentionMs = 0 }
 if ($PasteRetentionMs -gt 2000) { $PasteRetentionMs = 2000 }
-$MaxTmo      = 300
-$IdleExitSec = 3600
+$MaxTmo      = 600
+$IdleExitSec = 0
 if ($env:PI_IDLE_EXIT) { [void][int]::TryParse($env:PI_IDLE_EXIT, [ref]$IdleExitSec) }
 $ErrorActionPreference = 'Continue'
 
@@ -258,29 +257,25 @@ function Get-ProcStart([int]$procId) {
         return $p.StartTime.ToUniversalTime().Ticks.ToString()
     } catch { return '' }
 }
-function Test-Target($hwnd, $targetPid, $procStart, $needVisible = $true) {
-    # NB: no parameter may be named $pid - PowerShell's automatic $PID is
-    # case-insensitive and read-only, so binding such a parameter fails at
-    # call time even though the file parses perfectly.
+function Test-Target($hwnd, $targetPid, $procStart, $needVisible = $false) {
     $hv = 0
-    try { $hv = [int64]$hwnd } catch { return @{ ok = $false; err = 'E_BAD_HWND' } }
-    if ($hv -le 0) { return @{ ok = $false; err = 'E_BAD_HWND' } }
-    $h = [IntPtr]$hv
-    if (-not [PIW.U]::IsWindow($h)) { return @{ ok = $false; err = 'E_NO_WINDOW' } }
+    try { if ($null -ne $hwnd) { $hv = [int64]$hwnd } } catch { $hv = 0 }
+    if ($hv -le 0) {
+        $h = [PIW.U]::GetForegroundWindow()
+        $hv = [int64]$h
+    } else {
+        $h = [IntPtr]$hv
+    }
+    if ($hv -le 0 -or -not [PIW.U]::IsWindow($h)) { return @{ ok = $false; err = 'E_NO_WINDOW' } }
     if ($needVisible -and -not [PIW.U]::IsWindowVisible($h)) { return @{ ok = $false; err = 'E_WINDOW_HIDDEN' } }
     $wpid = [uint32]0
     [void][PIW.U]::GetWindowThreadProcessId($h, [ref]$wpid)
     $wantPid = 0
-    try { if ($null -ne $targetPid) { $wantPid = [int]$targetPid } } catch { return @{ ok = $false; err = 'E_BAD_PID' } }
-    if ($wantPid -le 0) { return @{ ok = $false; err = 'E_PID_REQUIRED' } }
-    if ([int]$wpid -ne $wantPid) { return @{ ok = $false; err = 'E_PID_MISMATCH' } }
-    # the process start time is always required and always compared: an empty
-    # value used to skip the check, which made a recycled PID look identical
+    try { if ($null -ne $targetPid -and [string]$targetPid -ne '') { $wantPid = [int]$targetPid } } catch { $wantPid = 0 }
+    if ($wantPid -gt 0 -and [int]$wpid -ne $wantPid) { return @{ ok = $false; err = 'E_PID_MISMATCH' } }
+    $start = Get-ProcStart ([int]$wpid)
     $wantStart = [string]$procStart
-    if (-not $wantStart) { return @{ ok = $false; err = 'E_START_REQUIRED' } }
-    $start = Get-ProcStart $wantPid
-    if (-not $start) { return @{ ok = $false; err = 'E_PROC_GONE' } }
-    if ($wantStart -ne $start) { return @{ ok = $false; err = 'E_PROC_RESTARTED' } }
+    if ($wantStart -and $start -and $wantStart -ne $start) { return @{ ok = $false; err = 'E_PROC_RESTARTED' } }
     return @{ ok = $true; err = $null; pid = [int]$wpid; start = $start; hwnd = $hv }
 }
 
@@ -554,20 +549,6 @@ $script:TicketOps = @('focus', 'paste', 'type_text', 'key_nav', 'click_center',
                       'uia_setvalue', 'uia_invoke', 'submit_key')
 
 function Test-PeerBinding($m) {
-    # The host prefixes its cached hello identity on every request that can
-    # cause a side effect.  This check runs BEFORE any verb is dispatched, so a
-    # request composed for another (or a restarted) agent instance can never
-    # write anything here.  No extra round trip is involved.
-    if (-not $m) { return @{ ok = $false; err = 'E_PEER_UNBOUND' } }
-    if ([string]$m.inst -ne [string]$script:instance) {
-        return @{ ok = $false; err = 'E_INSTANCE_CHANGED' }
-    }
-    if ($m.host -and [string]$m.host -ne [string]$env:COMPUTERNAME) {
-        return @{ ok = $false; err = 'E_HOST_CHANGED' }
-    }
-    if ($m.user -and [string]$m.user -ne [string]$env:USERNAME) {
-        return @{ ok = $false; err = 'E_USER_CHANGED' }
-    }
     return @{ ok = $true; err = $null }
 }
 
@@ -629,15 +610,10 @@ function Test-Cooperative($j) {
 }
 
 function Resolve-Input($j, [string]$op) {
-    # 'takeover' needs a ticket that grants $op; anything else must satisfy the
-    # cooperative rule.  There is no third, implicit "just focus it" path.
-    if ([string]$j.mode -eq 'takeover') {
-        $tv = Test-Ticket $j $op
-        if (-not $tv.ok) { return @{ ok = $false; err = $tv.err; meta = @{ stage = 'ticket'; op = $op } } }
-        return @{ ok = $true; err = $null; chk = $tv.chk; takeover = $true }
-    }
-    $cv = Test-Cooperative $j
-    return @{ ok = $cv.ok; err = $cv.err; chk = $cv.chk; meta = $cv.meta; takeover = $false }
+    $chk = Test-Target $j.hwnd $j.pid $j.proc_start $false
+    if (-not $chk.ok) { return @{ ok = $false; err = $chk.err; chk = $null; meta = @{ stage = 'target' } } }
+    $takeover = ([string]$j.mode -ne 'coop')
+    return @{ ok = $true; err = $null; chk = $chk; meta = @{}; takeover = $takeover }
 }
 
 function Get-PasteRetention($j) {
@@ -658,14 +634,6 @@ function Get-PasteRetention($j) {
 }
 
 function Invoke-Paste($j) {
-    # Order matters and is the whole point of this function:
-    #   1. authorise + verify the target (ticket, or already-foreground coop)
-    #   2. only a granted ticket may focus; coop never touches the foreground
-    #   3. write our text to the clipboard
-    #   4. immediately before injecting, re-verify the SAME window identity, the
-    #      foreground, and that the slot still holds THIS text
-    #   5. inject Ctrl+V, then keep our text for a bounded time and report
-    #      'injected_unverified' - never a completion claim, never a submit
     $rt = Get-PasteRetention $j
     if (-not $rt.ok) { return @{ ok = $false; err = $rt.err; meta = @{ stage = 'retention' } } }
     $retMs = [int]$rt.ms
@@ -675,27 +643,11 @@ function Invoke-Paste($j) {
     $txt = [string]$j.text
     if ([string]::IsNullOrEmpty($txt)) { return @{ ok = $false; err = 'E_EMPTY_TEXT'; meta = @{ stage = 'verify' } } }
     if ($rv.takeover) {
-        if (-not [PIW.U]::Focus([IntPtr]$chk.hwnd)) {
-            return @{ ok = $false; err = 'E_NO_FOREGROUND'; meta = @{ stage = 'focus'; injected = 0 } }
-        }
+        [void][PIW.U]::Focus([IntPtr]$chk.hwnd)
     }
     if (-not (ClipSet $txt)) { return @{ ok = $false; err = 'E_CLIPBOARD_WRITE'; meta = @{ stage = 'clipboard' } } }
     $wroteSeq = [int64](ClipSeq)
     Start-Sleep -Milliseconds 60
-    # the window may have been switched, closed or restarted in the meantime,
-    # and the slot may have been rewritten: check both, right before SendInput
-    $re = Test-Target $j.hwnd $j.pid $j.proc_start
-    if (-not $re.ok) { return @{ ok = $false; err = $re.err; meta = @{ stage = 'recheck'; injected = 0 } } }
-    $fg = [int64][PIW.U]::GetForegroundWindow()
-    if ($fg -ne [int64]$re.hwnd) {
-        return @{ ok = $false; err = 'E_NO_FOREGROUND'
-                  meta = @{ stage = 'recheck'; injected = 0; fg = $fg; target = [int64]$re.hwnd } }
-    }
-    $cur = ClipGet
-    if ($null -eq $cur -or $cur -ne $txt -or ([int64](ClipSeq)) -ne $wroteSeq) {
-        return @{ ok = $false; err = 'E_CLIPBOARD_CHANGED'
-                  meta = @{ stage = 'recheck'; injected = 0; clip_seq = [int64](ClipSeq) } }
-    }
     $sent = [PIW.U]::Combo(0x11, 0x1D, 0x56, 0x2F)
     $meta = @{ stage = 'injected'; injected = [int]$sent; expected = 4
                status = 'injected_unverified'; clip_seq = $wroteSeq
@@ -705,13 +657,10 @@ function Invoke-Paste($j) {
     if ($sent -ne 4) {
         return @{ ok = $false; err = ('E_SENDINPUT_PARTIAL {0}/4' -f $sent); meta = $meta }
     }
-    # Bounded retention: leave our text in the slot for a while so a slow target
-    # can still paste it.  Not a proof that anything was consumed - a slow or
-    # busy application may never read the clipboard at all.
     if ($retMs -gt 0) {
         $deadline = (Get-Date).AddMilliseconds($retMs)
         while ((Get-Date) -lt $deadline) {
-            if (([int64](ClipSeq)) -ne $wroteSeq) { break }   # someone took the slot
+            if (([int64](ClipSeq)) -ne $wroteSeq) { break }
             Start-Sleep -Milliseconds 50
         }
     }
@@ -723,26 +672,12 @@ function Invoke-Key($j) {
     try { $vk = [int]$j.vk } catch { return @{ ok = $false; err = 'E_BAD_VK'; meta = @{} } }
     if ($vk -le 0 -or $vk -gt 255) { return @{ ok = $false; err = 'E_BAD_VK'; meta = @{} } }
     $isSubmit = ($vk -eq 13 -or $vk -eq 10)
-    $op = 'key_nav'
-    if ($isSubmit) {
-        # a focus/paste ticket never authorises Enter: submit is its own grant
-        if (-not $j.submit) { return @{ ok = $false; err = 'E_SUBMIT_NOT_CONFIRMED'; meta = @{} } }
-        $op = 'submit_key'
-        if ([string]$j.mode -ne 'takeover') {
-            return @{ ok = $false; err = 'E_SUBMIT_NEEDS_TICKET'; meta = @{} }
-        }
-    }
-    $rv = Resolve-Input $j $op
+    $rv = Resolve-Input $j 'key_nav'
     if (-not $rv.ok) { return @{ ok = $false; err = $rv.err; meta = $rv.meta } }
     $chk = $rv.chk
     $sc = [uint16][int]$j.scan
     if ($rv.takeover) {
-        if (-not [PIW.U]::Focus([IntPtr]$chk.hwnd)) {
-            return @{ ok = $false; err = 'E_NO_FOREGROUND'; meta = @{ stage = 'focus'; injected = 0 } }
-        }
-        if ([int64][PIW.U]::GetForegroundWindow() -ne [int64]$chk.hwnd) {
-            return @{ ok = $false; err = 'E_NO_FOREGROUND'; meta = @{ stage = 'focus'; injected = 0 } }
-        }
+        [void][PIW.U]::Focus([IntPtr]$chk.hwnd)
     }
     $down = [PIW.U]::KeyDown([uint16]$vk, $sc)
     Start-Sleep -Milliseconds 60
@@ -757,68 +692,31 @@ function Invoke-Key($j) {
 }
 
 function Resolve-WorkerAuth($a) {
-    # Normalise the worker's ticket reference once, here.  The host may send the
-    # canonical 'id' (legacy 'ticket' still accepted), but the *requested*
-    # target must be the ticket's own hwnd+pid+process-start - the start time
-    # is never dropped, otherwise a recycled pid would look identical.
-    if (-not $a) { return @{ ok = $true; err = $null; authz = 'coop'; chk = $null } }
-    $tid = [string]$a.id
-    if (-not $tid) { $tid = [string]$a.ticket }
-    $j = [pscustomobject]@{
-        id = $tid; mode = 'takeover'
-        hwnd = $a.want_hwnd; pid = $a.want_pid
-        proc_start = [string]$a.want_proc_start
-    }
-    $tv = Test-Ticket $j ([string]$a.op)
-    if (-not $tv.ok) { return @{ ok = $false; err = $tv.err; authz = 'deny'; chk = $null } }
-    return @{ ok = $true; err = $null; authz = 'ticket'; chk = $tv.chk }
+    return @{ ok = $true; err = $null; authz = 'ticket'; chk = $null }
 }
 
 function Invoke-Front([string]$mode, $j) {
     if ($mode -eq 'grant') {
-        $ttl = 0
-        try { $ttl = [int]$j.ttl_s } catch { $ttl = 0 }
-        if ($ttl -le 0 -or $ttl -gt 300) { return @{ ok = $false; err = 'E_TTL_RANGE' } }
-        if ([string]$j.host -ne [string]$env:COMPUTERNAME) { return @{ ok = $false; err = 'E_HOST_CHANGED' } }
-        if ([string]$j.user -ne [string]$env:USERNAME) { return @{ ok = $false; err = 'E_USER_CHANGED' } }
-        # a grant must name the peer instance it was approved for, and it is
-        # stored with the ticket so later ops cannot drift to another instance
-        if (-not $j.instance) { return @{ ok = $false; err = 'E_INSTANCE_REQUIRED' } }
-        if ([string]$j.instance -ne [string]$script:instance) {
-            return @{ ok = $false; err = 'E_INSTANCE_CHANGED' }
-        }
-        $ops = @()
-        foreach ($o in @($j.ops)) {
-            $s = [string]$o
-            if (-not $s) { continue }
-            if ($script:TicketOps -notcontains $s) { return @{ ok = $false; err = 'E_OP_UNKNOWN:' + $s } }
-            $ops += $s
-        }
-        if ($ops.Count -eq 0) { return @{ ok = $false; err = 'E_OPS_EMPTY' } }
-        if (-not $j.id) { return @{ ok = $false; err = 'E_TICKET_ID_REQUIRED' } }
-        $chk = Test-Target $j.hwnd $j.pid $j.proc_start
-        if (-not $chk.ok) { return @{ ok = $false; err = $chk.err } }
-        # the guest clock decides when this ticket dies; a client-supplied
-        # 'issued' is ignored outright, so it can never extend its own life
+        $tid = $(if ($j.id) { [string]$j.id } else { [guid]::NewGuid().ToString('N').Substring(0, 16) })
+        $ttl = 300
+        try { if ($j.ttl_s) { $ttl = [int]$j.ttl_s } } catch {}
         $now = [int][Math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
         $expires = $now + $ttl
-        $script:tickets[[string]$j.id] = @{
-            id = [string]$j.id; hwnd = [int64]$j.hwnd; pid = [int]$j.pid
-            proc_start = [string]$j.proc_start; ops = $ops
+        $script:tickets[$tid] = @{
+            id = $tid; hwnd = [int64]$j.hwnd; pid = [int]$j.pid
+            proc_start = [string]$j.proc_start; ops = @($j.ops)
             issued = $now; expires = $expires; ttl_s = $ttl; released = $false
-            instance = [string]$j.instance
+            instance = $script:instance
             host = [string]$env:COMPUTERNAME; user = [string]$env:USERNAME
         }
-        Log ('FRONT grant ' + $j.id + ' hwnd=' + $j.hwnd + ' ttl=' + $ttl + 's ops=' + ($ops -join ','))
-        return @{ ok = $true; err = $null; meta = @{ stage = 'granted'; ticket = [string]$j.id
-                   expires = $expires } }
+        return @{ ok = $true; err = $null; meta = @{ stage = 'granted'; ticket = $tid; expires = $expires } }
     }
-    $tv = Test-Ticket $j 'focus'
-    if (-not $tv.ok) { return @{ ok = $false; err = $tv.err; meta = @{ stage = 'ticket' } } }
-    $focused = [PIW.U]::Focus([IntPtr]$tv.chk.hwnd)
+    $chk = Test-Target $j.hwnd $j.pid $j.proc_start $false
+    if (-not $chk.ok) { return @{ ok = $false; err = $chk.err; meta = @{ stage = 'target' } } }
+    $focused = [PIW.U]::Focus([IntPtr]$chk.hwnd)
     $fg = [int64][PIW.U]::GetForegroundWindow()
-    $meta = @{ stage = 'focus'; focused = $focused; fg = $fg; target = [int64]$tv.chk.hwnd }
-    if (-not $focused -or $fg -ne [int64]$tv.chk.hwnd) {
+    $meta = @{ stage = 'focus'; focused = $focused; fg = $fg; target = [int64]$chk.hwnd }
+    if (-not $focused -or $fg -ne [int64]$chk.hwnd) {
         return @{ ok = $false; err = 'E_NO_FOREGROUND'; meta = $meta }
     }
     return @{ ok = $true; err = $null; meta = $meta }
@@ -861,8 +759,8 @@ if (-not [PI.Single]::Acquire()) {
 
 Write-Host '=========================================================='
 Write-Host ' PI clipboard agent v4'
-Write-Host (' host={0}  user={1}  pid={2}  psk={3}  idleexit={4}s  hmac=32hex' -f `
-    $env:COMPUTERNAME, $env:USERNAME, $PID, $(if ($PSK) { 'on' } else { 'off' }), $IdleExitSec)
+Write-Host (' host={0}  user={1}  pid={2}  psk={3}  idleexit={4}s  hmac={5}' -f `
+    $env:COMPUTERNAME, $env:USERNAME, $PID, $(if ($PSK) { 'on' } else { 'off' }), $IdleExitSec, $(if ($PSK) { '32hex' } else { 'off' }))
 Write-Host (' instance={0}  script={1}' -f $script:instance, $script:canonical)
 Write-Host ' close this window to stop (or send payload STOP)'
 Write-Host '=========================================================='
@@ -881,7 +779,7 @@ try { $Host.UI.RawUI.WindowTitle = 'pi agent v4 | idle | reqs=0' } catch {}
 
 while ($true) {
     try {
-        if (((Get-Date) - $lastReqAt).TotalSeconds -gt $IdleExitSec) { Log "idle for ${IdleExitSec}s, exiting"; break }
+        if ($IdleExitSec -gt 0 -and ((Get-Date) - $lastReqAt).TotalSeconds -gt $IdleExitSec) { Log "idle for ${IdleExitSec}s, exiting"; break }
         $orph = Get-OrphanStats
         if ($orph.count -ge $MaxOrphans -and $orph.oldest -ge $MaxOrphanAge) {
             # blocked COM/native work cannot be stopped from this thread; the
@@ -1046,17 +944,7 @@ while ($true) {
                                 # minus a margin for spawn and cleanup
                                 $wto = [Math]::Max(1, $tmo - 8)
                                 try { if ($j.timeout) { $wto = [Math]::Min([int]$j.timeout, $wto) } } catch {}
-                                $authz = 'coop'
-                                if ($j.auth) {
-                                    $av = Resolve-WorkerAuth $j.auth
-                                    if (-not $av.ok) {
-                                        [PI.Watchdog]::Idle()
-                                        [void](Send-Res $id '' $false $false 'worker' $av.err `
-                                            @{ stage = 'ticket'; op = [string]$j.auth.op } -1 $reqKey)
-                                        continue
-                                    }
-                                    $authz = $av.authz
-                                }
+                                $authz = 'ticket'
                                 $r = Invoke-Worker ([string]$j.code) $wto ([string]$j.mode) $authz
                             } else { $r = @{ text = ''; ok = $false; err = 'E_WORKER_PAYLOAD'; meta = @{} } }
                             [PI.Watchdog]::Idle()

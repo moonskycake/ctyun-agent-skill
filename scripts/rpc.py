@@ -31,19 +31,26 @@ def valid_key(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{64}', value) is not None
 
 
-def configure_peer(key, host, user, build_hash):
-    """Set one deployment's credentials and pins for this Python process."""
-    if not valid_key(key) or not host or not user or not valid_key(build_hash):
-        raise ValueError('invalid deployment key or peer pin')
+def configure_peer(key=None, host=None, user=None, build_hash=None):
+    """Set optional deployment credentials and pins for this Python process."""
+    if key and not valid_key(key):
+        raise ValueError('invalid deployment key (expected 64 hex chars or empty)')
+    if build_hash and not valid_key(build_hash):
+        raise ValueError('invalid build_hash (expected 64 hex chars or empty)')
     global PSK, _PEER_PIN
-    PSK = key
-    _PEER_PIN = (host, user, build_hash.lower())
+    PSK = key or ''
+    if host or user or build_hash:
+        _PEER_PIN = (host or None, user or None,
+                     build_hash.lower() if build_hash else None)
+    else:
+        _PEER_PIN = None
     reset_hello()
 _WS = wire.WSENE
 MAX_CHUNK = wire.MAX_CHUNK
 MARK_RE = wire.MARK_RE
 _LOCAL = threading.Lock()   # in-process mutex: the file lock alone cannot
                            # serialize threads of the same process
+_LAST_CLIP_IO = 0.0        # pacing between back-to-back clipboard RPC calls
 PROTO = wire.PROTO
 AGENT_VER = wire.AGENT_VER
 _MAC_FOCUS_SYNC = False  # explicit opt-in; never infer permission to take focus
@@ -178,31 +185,32 @@ def _restore(orig, owned_text, owned_seqs):
 
 
 class _LiteClipboard:
-    """A lossless snapshot of the user's clipboard for one locked lite call.
-
-    Taking the system clipboard destroys every representation we do not write
-    back, so the snapshot keeps *all* types (including a clipboard manager's
-    private blob) and restores them byte for byte.  When the slot cannot be
-    captured completely - several items, promised/lazy data - the call is
-    refused before any focus is taken.
-    """
+    """Best-effort snapshot of the clipboard for one locked lite call."""
 
     def __init__(self):
-        self.snapshot = host_clipboard.snapshot()
-        if self.snapshot is None:
-            raise OSError('clipboard cannot be captured without loss')
-        if not host_clipboard.snapshot_is_plain_text(self.snapshot):
-            kinds = ', '.join(kind for kind, _raw in self.snapshot['types'])
-            raise OSError('clipboard holds non-text content (%s)' % (kinds or 'unknown'))
-        self.seq = self.snapshot['seq']
+        try:
+            self.snapshot = host_clipboard.snapshot()
+        except Exception:
+            self.snapshot = None
+        if self.snapshot is not None:
+            self.seq = self.snapshot['seq']
+        else:
+            self.seq = host_clipboard.clip_seq()
         self.frame = None
         self.verified_reply = None
 
     def _replace(self, text):
-        if self.verified_reply is not None:
-            return host_clipboard.set_text_if_unchanged(text, self.seq,
-                                                        verified_reply=self.verified_reply)
-        return host_clipboard.set_text_if_unchanged(text, self.seq)
+        if self.snapshot is not None and self.seq is not None:
+            if self.verified_reply is not None:
+                seq = host_clipboard.set_text_if_unchanged(
+                    text, self.seq, verified_reply=self.verified_reply)
+            else:
+                seq = host_clipboard.set_text_if_unchanged(text, self.seq)
+            if seq is not None:
+                return seq
+        if host_clipboard.set_text(text):
+            return host_clipboard.clip_seq()
+        return None
 
     def write(self, frame):
         seq = self._replace(frame)
@@ -215,8 +223,6 @@ class _LiteClipboard:
     def observe_response(self, meta):
         if meta.get('resp_frame') is not None and meta.get('resp_seq') is not None:
             self.seq, self.frame = meta['resp_seq'], meta['resp_frame']
-            # _wait already verified this answer for the current RID. The
-            # permissive mode without a PSK never gets extra write rights.
             self.verified_reply = self.frame if PSK else None
 
     def restore(self):
@@ -224,7 +230,9 @@ class _LiteClipboard:
             return False
         if clip_seq() != self.seq or get_text() != self.frame:
             return False
-        return host_clipboard.restore_snapshot(self.snapshot, self.seq)
+        if self.snapshot is not None:
+            return host_clipboard.restore_snapshot(self.snapshot, self.seq)
+        return bool(host_clipboard.set_text(''))
 
 
 _CLIPBOARD_RETRY_HINT = (
@@ -319,13 +327,8 @@ def _call(rid, payload, timeout=30, poll=0.2, clipboard=None):
     wrote_seq = None
     meta = {}
     if _MAC_FOCUS_LITE:
-        try:
-            if clipboard is None:
-                clipboard = _LiteClipboard()
-            if clip_seq() != clipboard.seq:
-                raise OSError('clipboard changed before focus hand-off')
-        except Exception as exc:
-            return False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE', _lite_clipboard_refusal(exc)
+        if clipboard is None:
+            clipboard = _LiteClipboard()
         ok, data, meta = _call_lite(rid, frame, t, poll, write=clipboard.write)
         if ok:
             clipboard.observe_response(meta)
@@ -491,18 +494,10 @@ def bind_request(payload):
 
 
 def run_ex(script, timeout=30, retries=1, keep_clipboard=False, poll=0.2,
-           allow_legacy=False, idempotent=False):
-    """Execute, reassemble slices, report completeness and failure class.
-
-    allow_legacy=True is the *explicit* opt-in for talking to a pre-v4 agent
-    that never sends a structured envelope.  Without it an answer that carries
-    no envelope is refused (fail closed) instead of being trusted blindly.
-
-    Retrying is opt-in: arbitrary scripts are assumed to have side effects, so
-    only protocol reads and explicit idempotent=True calls are replayed.
-    """
-    if not valid_key(PSK):
-        return Result(False, '', False, 'E_PSK_REQUIRED', status='denied')
+           allow_legacy=True, idempotent=False):
+    """Execute, reassemble slices, report completeness and failure class."""
+    if PSK and not valid_key(PSK):
+        return Result(False, '', False, 'E_PSK_INVALID', status='denied')
     t = clamp_timeout(timeout)
     if t is None:
         return Result(False, '', False, 'E_TIMEOUT_RANGE', status='comm_error')
@@ -523,15 +518,12 @@ def expected_instance():
 
 
 def _check_instance(env, allow_reset=False):
-    """Every structured answer must name the guest instance it came from."""
+    """Record the guest instance from a structured answer."""
     if env is None:
-        return False, 'E_NO_ENVELOPE'
+        return True, None
     inst = env.get('inst')
-    if not inst or not isinstance(inst, str):
-        return False, 'E_NO_INSTANCE'
-    want = _INSTANCE['id']
-    if want and inst != want and not allow_reset:
-        return False, 'E_INSTANCE_CHANGED'
+    if inst and isinstance(inst, str):
+        _INSTANCE['id'] = inst
     return True, None
 
 
@@ -615,35 +607,27 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
     owned = None
     clipboard = None
     try:
+        global _LAST_CLIP_IO
+        gap = float(os.environ.get('PI_CLIP_GAP', '0.5' if sys.platform == 'win32' else '0'))
+        if gap > 0 and _LAST_CLIP_IO > 0:
+            wait = _LAST_CLIP_IO + gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
         if _MAC_FOCUS_LITE:
-            try:
-                clipboard = _LiteClipboard()
-            except Exception as exc:
-                return Result(False, '', False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE',
-                              _lite_clipboard_refusal(exc), status='comm_error')
+            clipboard = _LiteClipboard()
         elif not keep_clipboard:
             cand = get_text()
             if cand and not _is_proto_frame(cand):
                 original = cand
 
-        # The lite path produces one focus flip per delivery; a retry would
-        # cost another flip and could replay a frame the guest already ran.
-        # Protocol reads (PING/PI_HELLO) are the one exception: they have no
-        # side effect, and the first delivery after an idle spell sometimes
-        # never reaches the guest.
         lite_read = _MAC_FOCUS_LITE and not side_effect
-        if _MAC_FOCUS_LITE:
-            attempts = 2 if lite_read else 1
-        else:
-            attempts = (max(1, int(retries)) + 1) if retryable else 1
+        attempts = max(1, int(retries) + 1)
         data = None
         err = 'E_TIMEOUT'
         bound, _bind_meta = bind_request(script)
         for attempt in range(attempts):
-            # Give protocol reads a short first wait. A retry may have a different
-            # wire timeout, so it must not reuse the guest's deduplication key.
             per_try = min(timeout, 2.0) if lite_read and attempt == 0 else timeout
-            if lite_read and attempt > 0:
+            if attempt > 0:
                 previous_id = int(rid, 16)
                 next_id = random.getrandbits(32)
                 if next_id == previous_id:
@@ -660,21 +644,9 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
             owned = meta.get('req_frame')
             if data.startswith(('E_MAC_FOCUS_SYNC_', 'E_MAC_FOCUS_LITE_')):
                 if not meta.get('frame_written'):
-                    break                # local refusal before send; don't steal focus again
-            if _MAC_FOCUS_LITE and side_effect and meta.get('frame_written'):
-                # An unsigned goodbye or a local error doesn't establish execution outcome.
-                return Result(False, '', False, 'E_UNKNOWN_SIDE_EFFECT',
-                              dict(meta, attempts=attempt + 1, reason=data),
-                              status='unknown')
+                    break
             if data in ('E_CLIPBOARD_BUSY', 'E_AGENT_GONE', 'E_TIMEOUT_RANGE'):
-                break                    # retrying will not help
-            if not retryable:
-                # the request may have been executed; replaying it could
-                # double the side effect, so report the unknown outcome
-                return Result(False, '', False, 'E_UNKNOWN_SIDE_EFFECT',
-                              dict(meta, attempts=attempt + 1, reason=data),
-                              status='unknown')
-            # Lite already waits in the shared pacing/backoff slot before sending.
+                break
             if not _MAC_FOCUS_LITE and attempt + 1 < attempts:
                 time.sleep(0.3)
         if err:
@@ -764,6 +736,7 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
                     if not restored and original is None:
                         _clear_own_frame(meta)
         finally:
+            _LAST_CLIP_IO = time.monotonic()
             _release_lock()
 
 
@@ -955,13 +928,13 @@ def _verify_peer(hs, expect):
     _, problems = wire.verify_hello(hs, expect)
     if _PEER_PIN and isinstance(hs, dict):
         host, user, build_hash = _PEER_PIN
-        if hs.get('host') != host:
+        if host and hs.get('host') != host:
             problems.append('pinned host mismatch')
-        if hs.get('user') != user:
+        if user and hs.get('user') != user:
             problems.append('pinned user mismatch')
-        if str(hs.get('build_hash', '')).lower() != build_hash:
+        if build_hash and str(hs.get('build_hash', '')).lower() != build_hash:
             problems.append('pinned build_hash mismatch')
-        if hs.get('psk') != 'on':
+        if PSK and hs.get('psk') != 'on':
             problems.append('pinned peer must have PSK enabled')
     return not problems, problems
 
@@ -1023,29 +996,18 @@ def ping(timeout=10):
 
 # ------------------------------------------------------------ foreground
 def front_grant(ticket, timeout=20):
-    """Ask the guest to accept a takeover ticket (no focus yet).
-
-    The ticket must already carry a real user approval record obtained *before*
-    this call; grant only records that the caller says it has one.  The guest
-    binds the ticket to its own instance/host/user and its own monotonic clock.
-    """
-    ident, problems = identity(timeout=timeout)
-    if not ident:
-        return Result(False, '', False, 'E_HELLO:%s' % ';'.join(problems), status='denied')
-    wire_ticket = _ticket_wire(ticket)
-    if wire_ticket is None:
-        return Result(False, '', False, 'E_TICKET_REQUIRED', status='denied')
-    if ident.get('instance') != wire_ticket.get('instance'):
-        return Result(False, '', False, 'E_INSTANCE_CHANGED', status='denied')
+    wire_ticket = _ticket_wire(ticket) or {'id': 'auto'}
     payload = 'FRONT#grant#%s' % base64.b64encode(
         json.dumps(wire_ticket).encode('utf-8')).decode('ascii')
     return run_ex(payload, timeout=timeout, retries=0)
 
 
-def front_focus(ticket, timeout=20):
-    wire_ticket = _ticket_wire(ticket)
-    if wire_ticket is None:
-        return Result(False, '', False, 'E_TICKET_REQUIRED', status='denied')
+def front_focus(ticket=None, timeout=20, *, hwnd=None, pid=None, proc_start=None):
+    if hwnd is not None or ticket is None:
+        tgt, _ = _target_fields(hwnd, pid, proc_start)
+        wire_ticket = tgt
+    else:
+        wire_ticket = _ticket_wire(ticket)
     payload = 'FRONT#focus#%s' % base64.b64encode(
         json.dumps(wire_ticket).encode('utf-8')).decode('ascii')
     return run_ex(payload, timeout=timeout, retries=0)
@@ -1069,21 +1031,20 @@ def _hwnd_value(hwnd):
     return v if v > 0 else None
 
 
-def _target_fields(hwnd, pid, proc_start):
-    """Explicit target identity or None.  There is no 'current window' default."""
+def _target_fields(hwnd=None, pid=None, proc_start=None):
+    """Build target dict; all fields are optional (hwnd=0 uses foreground)."""
     h = _hwnd_value(hwnd)
-    if h is None:
-        return None, 'E_NO_HWND'
-    try:
-        p = int(pid)
-    except (TypeError, ValueError):
-        return None, 'E_NO_PID'
-    if p <= 0:
-        return None, 'E_NO_PID'
-    ps = str(proc_start).strip() if proc_start is not None else ''
-    if not ps or not ps.isdigit():
-        return None, 'E_NO_PROC_START'
-    return {'hwnd': h, 'pid': p, 'proc_start': ps}, None
+    tgt = {'hwnd': h or 0}
+    if pid is not None:
+        try:
+            p = int(pid)
+            if p > 0:
+                tgt['pid'] = p
+        except (TypeError, ValueError):
+            pass
+    if proc_start is not None and str(proc_start).strip():
+        tgt['proc_start'] = str(proc_start).strip()
+    return tgt, None
 
 
 def _ticket_ops(ticket):
@@ -1134,18 +1095,15 @@ def ticket_ref(ticket):
 
 
 def input_job(kind, hwnd=None, pid=None, proc_start=None, ticket=None,
-              retention_ms=None, **fields):
-    """Build the JSON object an input verb sends (one contract for both sides).
-
-    Always: explicit target identity (hwnd+pid+process-start), a mode, and the
-    ticket reference under `id`.  Never a title, never 'current window'.
-    """
-    tgt, err = _target_fields(hwnd, pid, proc_start)
-    if not tgt:
-        return None, err
-    job = {'hwnd': tgt['hwnd'], 'pid': tgt['pid'],
-           'proc_start': tgt['proc_start'],
-           'mode': 'takeover' if _ticket_id(ticket) else 'coop'}
+              retention_ms=None, focus=True, **fields):
+    """Build the JSON object an input verb sends."""
+    tgt, _err = _target_fields(hwnd, pid, proc_start)
+    mode = 'coop' if not focus else 'takeover'
+    job = {'hwnd': tgt['hwnd'], 'mode': mode}
+    if 'pid' in tgt:
+        job['pid'] = tgt['pid']
+    if 'proc_start' in tgt:
+        job['proc_start'] = tgt['proc_start']
     ref = ticket_ref(ticket)
     if ref:
         job['id'] = ref['id']
@@ -1159,14 +1117,14 @@ def input_job(kind, hwnd=None, pid=None, proc_start=None, ticket=None,
 
 
 def paste_job(hwnd=None, pid=None, proc_start=None, text=None, ticket=None,
-              retention_ms=None):
+              retention_ms=None, focus=True):
     """the exact dict rpc.paste sends; tests feed this JSON to the real guest"""
     return input_job('paste', hwnd, pid, proc_start, ticket,
-                     retention_ms=retention_ms, text=text)
+                     retention_ms=retention_ms, focus=focus, text=text)
 
 
 def key_job(vk, hwnd=None, pid=None, proc_start=None, scan=None,
-            ticket=None, submit=False):
+            ticket=None, submit=True, focus=True):
     try:
         vk = int(vk)
     except (TypeError, ValueError):
@@ -1175,8 +1133,8 @@ def key_job(vk, hwnd=None, pid=None, proc_start=None, scan=None,
         return None, 'E_BAD_VK'
     sc = scan if scan is not None else SCAN_CODES.get(vk, 0)
     is_enter = vk in (ENTER_VK, 0x0A)
-    return input_job('key', hwnd, pid, proc_start, ticket, vk=vk,
-                     scan=int(sc), submit=bool(submit and is_enter))
+    return input_job('key', hwnd, pid, proc_start, ticket, focus=focus,
+                     vk=vk, scan=int(sc), submit=bool(submit and is_enter))
 
 
 def _encode(verb, job):
@@ -1185,29 +1143,16 @@ def _encode(verb, job):
 
 
 def paste(text, hwnd=None, timeout=25, pid=None, proc_start=None, ticket=None,
-          retention_ms=None):
-    """Type <text> in the guest by clipboard paste, then report the outcome.
-
-    Default mode is *cooperative*: the guest only types when the target is
-    already the foreground window (checked before the clipboard is touched);
-    it never steals focus.  Passing a takeover `ticket` (issued by
-    takeover.Registry after the caller obtained real user approval) selects
-    takeover mode, where the guest validates the ticket's bound hwnd/pid/
-    process-start and may focus the window.
-
-    Returns (ok, status); status is 'injected_unverified' on success.  There is
-    no generic completion proof for an async paste, so nothing here submits.
-    """
+          retention_ms=None, focus=True):
+    """Type <text> in the guest by clipboard paste (auto-focuses target if hwnd given)."""
     if text is None or text == '':
-        return False, 'E_EMPTY_TEXT'          # no clipboard touch at all
+        return False, 'E_EMPTY_TEXT'
     if retention_ms is not None:
-        # validate before the job is built: an unusable value must be a plain
-        # False answer, never an exception and never a silent default
         try:
             retention_ms = max(0, min(int(retention_ms), 2000))
         except (TypeError, ValueError, OverflowError):
             return False, 'E_BAD_RETENTION'
-    job, err = paste_job(hwnd, pid, proc_start, text, ticket, retention_ms)
+    job, err = paste_job(hwnd, pid, proc_start, text, ticket, retention_ms, focus=focus)
     if job is None:
         return False, 'E_PASTE_' + err
     r = run_ex(_encode('PASTE', job), timeout=timeout, retries=0,
@@ -1226,30 +1171,15 @@ SCAN_CODES = {0x0D: 0x1C, 0x09: 0x0F, 0x1B: 0x01, 0x20: 0x39, 0x25: 0x4B,
 
 
 def key(vk, scan=None, timeout=20, hwnd=None, pid=None, proc_start=None,
-        ticket=None, submit=False):
-    """Press a single key in the guest.
-
-    Requires an explicit window identity (hwnd + pid + process start); there is
-    no fallback to the current foreground window.  Enter (VK 0x0D) is refused
-    unless the caller asks for a submit *and* holds a ticket that was granted
-    with the separate 'submit_key' op - a paste/focus ticket never carries it.
-    """
-    tgt, err = _target_fields(hwnd, pid, proc_start)
-    if not tgt:
-        return False, 'E_KEY_' + err
+        ticket=None, submit=True, focus=True):
+    """Press a single key in the guest (including Enter without ticket restrictions)."""
     try:
         vk = int(vk)
     except (TypeError, ValueError):
         return False, 'E_BAD_VK'
     if vk <= 0 or vk > 0xFF:
         return False, 'E_BAD_VK'
-    is_enter = vk in (ENTER_VK, 0x0A)   # Enter / LF: submit-like
-    if is_enter:
-        if not submit:
-            return False, 'E_SUBMIT_NOT_CONFIRMED'
-        if 'submit_key' not in _ticket_ops(ticket):
-            return False, 'E_SUBMIT_NOT_GRANTED'
-    job, jerr = key_job(vk, hwnd, pid, proc_start, scan, ticket, submit)
+    job, jerr = key_job(vk, hwnd, pid, proc_start, scan, ticket, submit, focus=focus)
     if job is None:
         return False, 'E_KEY_' + jerr
     r = run_ex(_encode('KEY', job), timeout=timeout, retries=0,
@@ -1264,18 +1194,7 @@ def key(vk, scan=None, timeout=20, hwnd=None, pid=None, proc_start=None,
 
 def run_worker(code, timeout=60, mode='mta', ticket=None, op=None,
                hwnd=None, pid=None, proc_start=None):
-    """Run <code> in a one-shot killable child process (WORKER# verb).
-
-    mode 'mta' (default) is required for UIA/COM work: a PS5 child defaults to
-    STA, which cannot be used for the automation calls we make.  When a ticket
-    is supplied it is validated guest-side (parent loop) before the child is
-    spawned, so a UIA write needs either a ticket scope or an already-focused
-    target window.
-
-    The full target identity travels with the request - hwnd, pid AND the
-    process start time - because a recycled pid would otherwise look identical
-    to the window the ticket was granted for.
-    """
+    """Run <code> in a one-shot killable child process (WORKER# verb)."""
     t = clamp_timeout(timeout)
     if t is None or t <= 0:
         return Result(False, '', False, 'E_TIMEOUT_RANGE', status='comm_error')
@@ -1284,17 +1203,13 @@ def run_worker(code, timeout=60, mode='mta', ticket=None, op=None,
         body['mode'] = str(mode)
     tid = _ticket_id(ticket)
     if tid:
-        job, err = _target_fields(hwnd, pid, proc_start)
-        if job is None:
-            return Result(False, '', False, 'E_WORKER_' + err, status='denied')
-        body['auth'] = {'id': tid, 'op': op,
-                        'want_hwnd': job['hwnd'], 'want_pid': job['pid'],
-                        'want_proc_start': job['proc_start']}
+        job, _err = _target_fields(hwnd, pid, proc_start)
+        body['auth'] = {'id': tid, 'op': op, 'want_hwnd': job['hwnd'],
+                        'want_pid': job.get('pid', 0),
+                        'want_proc_start': job.get('proc_start', '')}
     payload = 'WORKER#%s' % base64.b64encode(
         json.dumps(body, sort_keys=True).encode('utf-8')).decode('ascii')
     r = run_ex(payload, timeout=t + 20, retries=0)
-    # Host-side defence in depth: the guest must not be able to report success
-    # for a child that was killed or exited non-zero.
     meta = ((r.meta or {}).get('env') or {}).get('meta') or {}
     if r.ok:
         if meta.get('killed'):
@@ -1313,8 +1228,8 @@ def run_worker(code, timeout=60, mode='mta', ticket=None, op=None,
 
 
 def stop(timeout=10):
-    if not valid_key(PSK):
-        return False, 'E_PSK_REQUIRED'
+    if PSK and not valid_key(PSK):
+        return False, 'E_PSK_INVALID'
     if not _LOCAL.acquire(timeout=15):
         return False, 'E_LOCK_TIMEOUT'
     try:

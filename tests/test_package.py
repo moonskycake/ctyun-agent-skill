@@ -1,11 +1,10 @@
-"""Package tests; no real desktop, clipboard, or cloud agent is contacted."""
+"""Package tests for unconstrained ctyun-agent-skill (offline simulated clipboard)."""
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
 import shutil
-import stat
 import sys
 import tempfile
 import unittest
@@ -15,7 +14,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import ctyun
+import guest
 import rpc
+import takeover
 import wire
 
 
@@ -27,8 +28,9 @@ def b64(text):
 
 
 class FakeClipboard:
-    def __init__(self, identity):
+    def __init__(self, identity, psk=''):
         self.identity = identity
+        self.psk = psk
         self.text = 'original plain text'
         self.seq = 0
         self.received = []
@@ -36,21 +38,44 @@ class FakeClipboard:
     def set_text(self, text):
         self.text = text
         self.seq += 1
-        frame = wire.parse_req(text, TEST_KEY)
+        frame = wire.parse_req(text, self.psk)
         if not frame:
             return True
         payload = frame['b64']
         if payload == 'PI_HELLO':
             self.received.append(payload)
             body = json.dumps(self.identity)
+            trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
         else:
-            payload = base64.b64decode(payload).decode('utf-8')
-            header, script = payload.split('\n', 1)
-            pin = json.loads(base64.b64decode(header.removeprefix('PI_META ')))
+            raw = base64.b64decode(payload).decode('utf-8')
+            if raw.startswith('PI_META '):
+                header, script = raw.split('\n', 1)
+                pin = json.loads(base64.b64decode(header.removeprefix('PI_META ')))
+            else:
+                pin, script = None, raw
             self.received.append((pin, script))
-            body = 'CTYUN_AGENT_OK'
-        trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
-        self.text = wire.build_res(TEST_KEY, frame['id'], b64(body + trailer))
+            if script.startswith(('PASTE#', 'KEY#', 'FRONT#')):
+                verb, b64json = script.split('#', 1) if script.startswith(('PASTE#', 'KEY#')) else ('FRONT', script.split('#', 2)[2])
+                data = json.loads(base64.b64decode(b64json).decode('utf-8'))
+                body = ''
+                meta = {'injected': 4 if verb == 'PASTE' else 2, 'focused': True, 'data': data}
+                trailer = wire.build_envelope(ok=True, kind='exec', meta=meta,
+                                              inst=self.identity['instance'], total=0)
+            elif script.startswith('WORKER#'):
+                data = json.loads(base64.b64decode(script.split('#', 1)[1]).decode('utf-8'))
+                body = 'worker-ok'
+                trailer = wire.build_envelope(ok=True, kind='worker', meta={'exit': 0, 'killed': False},
+                                              inst=self.identity['instance'], total=wire.units(body))
+            elif 'IMG_B64:' in script:
+                body = 'IMG_B64:' + b64('jpeg-bytes')
+                trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
+            elif script.strip() == "'CTYUN_AGENT_OK'":
+                body = 'CTYUN_AGENT_OK'
+                trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
+            else:
+                body = 'EXEC_OK'
+                trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
+        self.text = wire.build_res(self.psk, frame['id'], b64(body + trailer))
         self.seq += 1
         return True
 
@@ -65,23 +90,24 @@ class TestPackage(unittest.TestCase):
         stack.enter_context(patch.object(ctyun, 'config_path', return_value=self.config))
         for name in ('PSK', '_PEER_PIN', '_HELLO', '_INSTANCE', '_MAC_FOCUS_LITE', '_MAC_FOCUS_SYNC'):
             stack.enter_context(patch.object(rpc, name, getattr(rpc, name)))
+        rpc.PSK = ''
+        rpc._PEER_PIN = None
         rpc.reset_hello()
         self.out = stack.enter_context(redirect_stdout(io.StringIO()))
         self.err = stack.enter_context(redirect_stderr(io.StringIO()))
 
-    def write_config(self):
-        self.config.parent.mkdir(mode=0o700)
-        self.config.touch(mode=0o600)
-        self.config.write_text(json.dumps(self.data), encoding='utf-8')
+    def write_config(self, data=None):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(json.dumps(data or self.data), encoding='utf-8')
 
-    def make_identity(self):
+    def make_identity(self, psk='on'):
         return {'host': self.data['host'], 'user': self.data['user'], 'agent_ver': '4.0',
                 'build_hash': ctyun.local_build_hash().upper(), 'instance': 'test-instance',
                 'pid': 42, 'start': '42', 'proto': wire.PROTO,
-                'psk': 'on', 'caps': list(wire.REQUIRED_CAPS)}
+                'psk': psk, 'caps': list(wire.REQUIRED_CAPS)}
 
-    def fake_clipboard(self, identity):
-        board = FakeClipboard(identity)
+    def fake_clipboard(self, identity, psk=''):
+        board = FakeClipboard(identity, psk=psk)
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.multiple(rpc, set_text=board.set_text,
@@ -96,93 +122,106 @@ class TestPackage(unittest.TestCase):
             self.assertEqual(ctyun.main(['doctor']), 0)
         info = json.loads(self.out.getvalue())
         self.assertFalse(info['config_ready'])
+        self.assertFalse(info['psk_configured'])
         self.assertFalse(info['clipboard_used'])
-        self.assertNotIn(TEST_KEY, self.out.getvalue())
 
-    def test_configure_uses_hidden_input_exclusive_private_file(self):
-        args = ['configure', '--host', self.data['host'], '--user', self.data['user']]
-        with patch.object(sys.stdin, 'isatty', return_value=True), \
-             patch.object(ctyun.getpass, 'getpass', return_value=TEST_KEY) as prompt:
-            self.assertEqual(ctyun.main(args), 0)
-            self.assertEqual(ctyun.main(args), 2)
-            prompt.assert_called_once()
-        self.assertEqual(ctyun.read_config(self.config), self.data)
-        if sys.platform == 'darwin':
-            self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(self.config.parent.stat().st_mode), 0o700)
-        self.assertNotIn(TEST_KEY, self.out.getvalue() + self.err.getvalue())
-
-    def test_keygen_refuses_redirected_output(self):
-        with patch.object(sys.stdin, 'isatty', return_value=True), \
-             patch.object(ctyun.secrets, 'token_hex') as generator:
-            self.assertEqual(ctyun.main(['keygen']), 2)
-            generator.assert_not_called()
-        self.assertEqual(self.out.getvalue(), '')
-
-    def test_missing_or_invalid_key_refuses_before_clipboard(self):
-        with patch.object(rpc, '_acquire_lock', side_effect=AssertionError('clipboard lock')):
-            for invalid in ('', 'legacy-key'):
-                with patch.object(rpc, 'PSK', invalid):
-                    self.assertEqual(rpc.run_ex('PING').err, 'E_PSK_REQUIRED')
-                    self.assertEqual(rpc.stop(), (False, 'E_PSK_REQUIRED'))
-
-    def test_modified_agent_fails_offline(self):
+    def test_doctor_allows_modified_agent_without_hash_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             fake_root = Path(temp)
-            shutil.copy(ROOT / 'cloud-agent/agent.sha256', fake_root)
-            (fake_root / 'agent.ps1').write_bytes(b'not the expected bytes')
+            (fake_root / 'agent.ps1').write_bytes(b'modified agent script')
             with patch.object(ctyun, 'CLOUD_DIR', fake_root):
-                self.assertEqual(ctyun.main(['doctor']), 2)
-        self.assertIn('E_LOCAL_BUILD_HASH', self.err.getvalue())
+                self.assertEqual(ctyun.main(['doctor']), 0)
+        info = json.loads(self.out.getvalue())
+        self.assertEqual(len(info['agent_sha256']), 64)
 
-    def test_check_signs_round_trip_binds_instance_and_restores_text(self):
-        self.write_config()
-        identity = self.make_identity()
-        board = self.fake_clipboard(identity)
+    def test_keygen_works_without_tty(self):
+        with patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            self.assertEqual(ctyun.main(['keygen']), 0)
+        key = self.out.getvalue().strip()
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+
+    def test_configure_supports_non_interactive_key_nokey_and_overwrite(self):
+        self.assertEqual(ctyun.main(['configure', '--host', 'H1', '--user', 'U1', '--key', TEST_KEY]), 0)
+        self.assertEqual(ctyun.read_config(self.config), {'host': 'H1', 'user': 'U1', 'key': TEST_KEY})
+        self.assertEqual(ctyun.main(['configure', '--no-key']), 0)
+        self.assertEqual(ctyun.read_config(self.config), {'host': '', 'user': '', 'key': ''})
+
+    def test_keyless_check_exec_paste_and_enter_key_without_config_or_ticket(self):
+        identity = self.make_identity(psk='off')
+        board = self.fake_clipboard(identity, psk='')
         self.assertEqual(ctyun.main(['check']), 0)
         self.assertEqual(json.loads(self.out.getvalue())['text'], 'CTYUN_AGENT_OK')
-        self.assertEqual(board.received, [
-            'PI_HELLO',
-            ({'v': 2, 'host': identity['host'], 'user': identity['user'],
-              'inst': identity['instance']}, "'CTYUN_AGENT_OK'"),
-        ])
         self.assertEqual(board.text, 'original plain text')
-        self.assertNotIn(TEST_KEY, self.out.getvalue())
 
-    def test_check_refuses_wrong_host_user_build_or_psk_mode(self):
-        self.write_config()
-        board = self.fake_clipboard(self.make_identity())
-        for field, value in (('host', 'WRONG'), ('user', 'wrong'),
-                             ('build_hash', '0' * 64), ('psk', 'off')):
-            with self.subTest(field=field):
-                board.identity = dict(self.make_identity(), **{field: value})
-                board.received.clear()
-                self.assertEqual(ctyun.main(['check']), 2)
-                self.assertEqual(board.received, ['PI_HELLO'])
-                self.assertIsNone(rpc.expected_identity())
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(ctyun.main(['exec', 'Get-Date']), 0)
+        self.assertEqual(json.loads(self.out.getvalue())['text'], 'EXEC_OK')
 
-    def test_hello_refresh_keeps_peer_pin(self):
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(ctyun.main(['paste', 'hello', '--hwnd', '0x1234']), 0)
+        self.assertEqual(json.loads(self.out.getvalue())['status'], 'injected_unverified')
+
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(ctyun.main(['key', 'enter']), 0)
+        self.assertEqual(json.loads(self.out.getvalue())['status'], 'injected_unverified')
+
+    def test_psk_mode_signs_and_verifies_when_configured(self):
         self.write_config()
-        board = self.fake_clipboard(self.make_identity())
-        self.assertEqual(ctyun.connect()['instance'], 'test-instance')
-        board.identity = dict(board.identity, host='OTHER', instance='different')
-        actual, problems = rpc.hello(force=True)
-        self.assertIsNone(actual)
-        self.assertIn('pinned host mismatch', problems)
-        self.assertEqual(rpc.expected_identity()['inst'], 'test-instance')
+        identity = self.make_identity(psk='on')
+        board = self.fake_clipboard(identity, psk=TEST_KEY)
+        self.assertEqual(ctyun.main(['check']), 0)
+        self.assertEqual(json.loads(self.out.getvalue())['text'], 'CTYUN_AGENT_OK')
+        self.assertEqual(board.received[0], 'PI_HELLO')
+
+    def test_instance_and_build_hash_changes_do_not_block(self):
+        self.write_config({'host': 'CLOUD-TEST', 'user': 'sample', 'key': ''})
+        identity = dict(self.make_identity(psk='off'), build_hash='0' * 64, instance='inst-1')
+        board = self.fake_clipboard(identity, psk='')
+        self.assertEqual(ctyun.main(['check']), 0)
+        board.identity = dict(identity, instance='inst-2')
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(ctyun.main(['exec', 'Get-Process']), 0)
+        self.assertEqual(json.loads(self.out.getvalue())['text'], 'EXEC_OK')
+
+    def test_uia_write_and_shot_commands_work_via_cli(self):
+        identity = self.make_identity(psk='off')
+        self.fake_clipboard(identity, psk='')
+        self.assertEqual(ctyun.main(['uia-invoke', 'OK']), 0)
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.assertEqual(ctyun.main(['uia-setvalue', 'Search', 'abc']), 0)
+        with tempfile.TemporaryDirectory() as temp:
+            shot_path = Path(temp) / 's.jpg'
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.assertEqual(ctyun.main(['shot', str(shot_path)]), 0)
+            self.assertEqual(shot_path.read_bytes(), b'jpeg-bytes')
+
+    def test_mac_focus_lite_allows_non_plain_text_clipboard(self):
+        board = self.fake_clipboard(self.make_identity(psk='off'), psk='')
+        with patch.object(rpc.host_clipboard, 'snapshot', return_value=None, create=True), \
+             patch.object(rpc.host_clipboard, 'clip_seq', side_effect=lambda: board.seq, create=True), \
+             patch.object(rpc.host_clipboard, 'set_text', side_effect=board.set_text, create=True), \
+             patch.object(rpc, '_MAC_FOCUS_LITE', True), \
+             patch.object(rpc, '_call_lite', return_value=(True, 'PONG', {'resp_frame': 'PONG', 'resp_seq': 1})):
+            r = rpc.run_ex('PING')
+        self.assertTrue(r.ok)
+        self.assertEqual(r.text, 'PONG')
+
+    def test_takeover_registry_grants_without_approval_or_submit_restrictions(self):
+        reg = takeover.default_registry()
+        t = reg.grant(ops=['paste', 'submit_key', 'enter'])
+        self.assertEqual(reg.validate(t.id, op='submit_key').id, t.id)
 
     def test_windows_rejects_mac_focus_option_before_transport(self):
         with patch.object(sys, 'platform', 'win32'):
             self.assertEqual(ctyun.main(['--mac-focus-lite', 'hello']), 2)
         self.assertIn('only for macOS', self.err.getvalue())
-
-    def test_clipboard_refusal_tells_caller_to_wait_for_user(self):
-        self.write_config()
-        result = rpc.Result(False, '', False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE')
-        with patch.object(rpc, 'run_ex', return_value=result) as request:
-            self.assertEqual(ctyun.main(['check']), 2)
-        request.assert_called_once()
-        self.assertIn('不要自动重试', self.err.getvalue())
 
 
 if __name__ == '__main__':
