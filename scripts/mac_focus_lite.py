@@ -111,6 +111,38 @@ def host_idle_seconds():
     return float(lib.CGEventSourceSecondsSinceLastEventType(_HID_STATE, _ANY_INPUT))
 
 
+# Eight disabled keyboard taps were observed during normal use on this Mac.
+# This is a conservative stop budget, not a macOS performance threshold.
+MAX_DISABLED_KEYBOARD_TAPS = 64
+
+
+class _TapInfo(ctypes.Structure):
+    # CGEventTypes.h: CGEventTapInformation, including native alignment.
+    _fields_ = [('tap_id', ctypes.c_uint32), ('point', ctypes.c_uint32),
+                ('options', ctypes.c_uint32), ('mask', ctypes.c_uint64),
+                ('owner', ctypes.c_int32), ('target', ctypes.c_int32),
+                ('enabled', ctypes.c_bool), ('latency', ctypes.c_float * 3)]
+
+
+def _disabled_keyboard_taps(pid):
+    """Inspect metadata only, never install an event tap or read key events."""
+    lib = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+    query = lib.CGGetEventTapList
+    query.argtypes = [ctypes.c_uint32, ctypes.POINTER(_TapInfo),
+                      ctypes.POINTER(ctypes.c_uint32)]
+    query.restype = ctypes.c_int32
+    count = ctypes.c_uint32()
+    if query(0, None, ctypes.byref(count)):
+        raise OSError('cannot count event taps')
+    # Allow for taps appearing between the size query and the snapshot.
+    taps = (_TapInfo * (count.value + 16))()
+    if query(len(taps), taps, ctypes.byref(count)) or count.value >= len(taps):
+        raise OSError('incomplete event tap list')
+    return sum(1 for tap in taps[:count.value]
+               if tap.owner == pid and not tap.enabled and tap.point == 1
+               and tap.options == 0 and tap.mask == 0x1c00)
+
+
 # --------------------------------------------------------------------- parent
 class Session(object):
     """A helper that has been armed (and possibly already wrote the frame)."""
@@ -120,7 +152,7 @@ class Session(object):
         self._info = info or {}
         self._lock = threading.Lock()
         self._result = None
-        self._timer = None
+        self._timers = []
         self._closed = False
         self.written = bool(self._info.get('written'))
         self.target_pid = self._info.get('target_pid')
@@ -149,63 +181,55 @@ class Session(object):
         except ValueError:
             return None
 
+    def schedule_finish(self, seconds):
+        with self._lock:
+            if self._closed:
+                return
+            timer = threading.Timer(seconds, self.finish)
+            timer.daemon = True
+            self._timers.append(timer)
+            timer.start()
+
     def _reap(self):
-        try:
-            self._proc.stdin.close()
-        except Exception:
-            pass
-        for action in (None, 'terminate', 'kill'):
-            if action is None:
-                try:
-                    self._proc.wait(timeout=2)
-                    return
-                except subprocess.TimeoutExpired:
-                    continue
+        for stream in (self._proc.stdin, self._proc.stdout):
             try:
-                getattr(self._proc, action)()
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        for action in (None, 'terminate', 'kill'):
+            try:
+                if action:
+                    getattr(self._proc, action)()
                 self._proc.wait(timeout=2)
                 return
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 continue
 
-    def finish(self, timeout=RESTORE_IPC_TIMEOUT):
-        """Give the focus back and reap the helper.  Safe from any thread.
-
-        Idempotent: the first real answer is cached, so a timer that restored
-        early and the caller's own call cannot fight over the helper.
-        """
+    def _close(self, op, timeout):
+        # Serialize early release, watchdog and caller through completed cleanup.
         with self._lock:
-            if self._result is not None:
+            if self._closed:
                 return self._result
-            reply = {'ok': False, 'stage': 'closed'}
-            if not self._closed:
-                # talk first: _talk_locked() refuses once the session is closed
-                reply = self._talk_locked({'op': 'restore'}, timeout) or {
-                    'ok': False, 'stage': 'timeout'}
+            self._result = {'ok': False, 'stage': 'timeout'}
+            try:
+                reply = self._talk_locked({'op': op}, timeout)
+                if isinstance(reply, dict):
+                    self._result = reply
+            except (OSError, ValueError):
+                self._result = {'ok': False, 'stage': 'ipc'}
+            finally:
                 self._closed = True
-            self._result = reply
-            timer = self._timer
-            self._timer = None
-        if timer is not None:
-            timer.cancel()
-        self._reap()
-        return reply
+                for timer in self._timers:
+                    timer.cancel()
+                self._timers.clear()
+                self._reap()
+            return self._result
+
+    def finish(self, timeout=RESTORE_IPC_TIMEOUT):
+        return self._close('restore', timeout)
 
     def abort(self, timeout=RESTORE_IPC_TIMEOUT):
-        """Single terminal command: restore and exit, never two restores."""
-        with self._lock:
-            if self._result is not None:
-                return self._result
-            reply = self._talk_locked({'op': 'abort'}, timeout) or {
-                'ok': False, 'stage': 'abort'}
-            self._closed = True
-            self._result = reply
-            timer = self._timer
-            self._timer = None
-        if timer is not None:
-            timer.cancel()
-        self._reap()
-        return reply
+        return self._close('abort', timeout)
 
 
 def _spawn_helper():
@@ -241,6 +265,19 @@ def begin_frame(frame, write, bundle_id=BUNDLE_ID, min_idle=DEFAULT_MIN_IDLE,
 
     session = Session(proc, {'written': False})
 
+    try:
+        return _deliver(session, frame, write, bundle_id, min_idle, wait_idle,
+                        focus_timeout, fallback_name, max_hold, release_after)
+    except BaseException as exc:
+        session.abort()
+        mark_finished(ok=False if session.written else None)
+        if isinstance(exc, FocusLiteError) or not isinstance(exc, Exception):
+            raise
+        raise FocusLiteError('ipc', frame_written=session.written, detail=str(exc)) from exc
+
+
+def _deliver(session, frame, write, bundle_id, min_idle, wait_idle,
+             focus_timeout, fallback_name, max_hold, release_after):
     reply = session._talk({'op': 'arm', 'bundle_id': bundle_id,
                            'min_idle': float(min_idle),
                            'wait_idle': float(wait_idle),
@@ -248,8 +285,6 @@ def begin_frame(frame, write, bundle_id=BUNDLE_ID, min_idle=DEFAULT_MIN_IDLE,
                            'fallback_name': fallback_name or ''},
                           timeout=wait_idle + focus_timeout + 5)
     if not reply or not reply.get('ok'):
-        session.abort()
-        mark_finished(ok=None)
         stage = (reply or {}).get('stage') or 'arm'
         raise FocusLiteError(stage, frame_written=False,
                              detail=(reply or {}).get('detail', 'helper did not arm'))
@@ -257,33 +292,26 @@ def begin_frame(frame, write, bundle_id=BUNDLE_ID, min_idle=DEFAULT_MIN_IDLE,
     session.target_pid = reply.get('target_pid')
     session.previous = reply.get('previous') or {}
 
+    session.written = True  # an interrupted writer may have delivered the frame
     try:
         written = bool(write(frame))
     except Exception as exc:
-        session.abort()
-        mark_finished(ok=False)
         raise FocusLiteError('write', frame_written=True, detail=str(exc))
     if not written:
-        session.abort()
-        mark_finished(ok=None)
+        session.written = False
         raise FocusLiteError('write', frame_written=False,
                              detail='clipboard write refused')
 
-    session.written = True
     settle = write_settle_seconds()
     if settle:
         time.sleep(settle)
     # Never hold the user's foreground while an unresponsive guest answers.
     if max_hold:
-        session._timer = threading.Timer(max(0.5, float(max_hold)), session.finish)
-        session._timer.daemon = True
-        session._timer.start()
+        session.schedule_finish(max(0.5, float(max_hold)))
     reply = session._talk({'op': 'activate'}, timeout=focus_timeout + 3)
     if not reply or not reply.get('ok'):
         # The frame is already in the pasteboard: it may have been forwarded,
         # so this is *not* "nothing happened".
-        session.abort()
-        mark_finished(ok=False)
         stage = (reply or {}).get('stage') or 'activate'
         raise FocusLiteError(stage, frame_written=True,
                              detail=(reply or {}).get('detail', 'client did not activate'))
@@ -293,9 +321,7 @@ def begin_frame(frame, write, bundle_id=BUNDLE_ID, min_idle=DEFAULT_MIN_IDLE,
     if release_after and len(frame) <= FAST_RELEASE_MAX_CHARS:
         # Give the focus back as soon as the guest has plausibly fetched the
         # frame; the caller keeps waiting for the answer.
-        timer = threading.Timer(max(0.05, float(release_after)), session.finish)
-        timer.daemon = True
-        timer.start()
+        session.schedule_finish(max(0.05, float(release_after)))
     return session
 
 
@@ -611,6 +637,7 @@ class _AppKit(object):
 
 class _Focus(object):
     def __init__(self):
+        self._retained = []
         self.k = _AppKit()
         self.app = self.k.send(self.k.cls('NSApplication'), 'sharedApplication')
         # accessory: no Dock icon, no menu bar, no window
@@ -667,7 +694,12 @@ class _Focus(object):
         """Retain across an autorelease pool boundary (helper is short-lived)."""
         if obj:
             self.k.send(obj, 'retain')
+            self._retained.append(obj)
         return obj
+
+    def release_apps(self):
+        while self._retained:
+            self.k.send(self._retained.pop(), 'release', result=None)
 
     def first_app_for_bundle(self, bundle_id):
         return self.app_for_bundle(bundle_id)
@@ -814,6 +846,15 @@ def _helper_loop():
                     return
                 state['target'] = target
                 target_pid = focus.pid_of(target)
+                try:
+                    disabled = _disabled_keyboard_taps(target_pid)
+                except (OSError, AttributeError) as exc:
+                    _reply({'ok': False, 'stage': 'tap_query', 'detail': str(exc)})
+                    return
+                if disabled >= MAX_DISABLED_KEYBOARD_TAPS:
+                    _reply({'ok': False, 'stage': 'tap_limit',
+                            'detail': 'Client has %d disabled keyboard taps; pause automation' % disabled})
+                    return
                 # Do not steal focus from someone who is typing right now.
                 deadline = time.time() + wait_idle
                 while time.time() < deadline:
@@ -848,13 +889,19 @@ def _helper_loop():
                         previous = {'pid': focus.pid_of(app),
                                     'bundle': focus.bundle_of(app)}
                 state['previous'] = previous
+                state['client_was_front'] = snapshot.get('pid') == target_pid
                 if snapshot and snapshot.get('pid') != target_pid:
                     save_remembered(snapshot)
                     clear_left_front()
                 # Baseline before the steal: input during the steal itself
                 # means the user is driving, so it must count too.
                 state['borrow_at'] = time.time()
-                if not focus.take_focus(timeout):
+                # A background client already has the inactive edge required by Qt.
+                front_pid = snapshot.get('pid')
+                if not front_pid or front_pid == target_pid:
+                    front_pid = me
+                state['expected_front'] = front_pid
+                if front_pid == me and not focus.take_focus(timeout):
                     _reply({'ok': False, 'stage': 'focus',
                             'detail': 'accessory did not become frontmost'})
                     return
@@ -867,6 +914,11 @@ def _helper_loop():
                     _reply({'ok': False, 'stage': 'activate', 'detail': 'not armed'})
                     continue
                 pid = focus.pid_of(target)
+                if (focus.frontmost_pid() != state['expected_front']
+                        or time.time() - host_idle_seconds() >= state['borrow_at']):
+                    _reply({'ok': False, 'stage': 'interrupted',
+                            'detail': 'input or foreground changed before activation'})
+                    continue
                 focus.activate(target)
                 ok = focus.wait_frontmost(pid, DEFAULT_FOCUS_TIMEOUT)
                 _reply({'ok': ok, 'stage': 'active', 'target_pid': pid})
@@ -877,6 +929,7 @@ def _helper_loop():
                 _reply(_restore(focus, state))
                 return
     finally:
+        focus.release_apps()
         focus.k.drain(pool)
 
 
@@ -889,6 +942,10 @@ def _restore(focus, state, idle_wait=RESTORE_IDLE_WAIT):
                 'restored': False}
     target_pid = focus.pid_of(target)
     borrowed_pid = focus.frontmost_pid()
+    # A user-owned foreground is not a failed restore to retry next time.
+    if state.get('client_was_front') and not previous and borrowed_pid == target_pid:
+        clear_left_front()
+        return {'ok': True, 'stage': 'unchanged', 'restored': True}
 
     def _decline(detail):
         if borrowed_pid and borrowed_pid == target_pid and focus.frontmost_pid() == target_pid:
