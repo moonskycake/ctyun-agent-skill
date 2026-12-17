@@ -60,7 +60,7 @@ class TestResources(unittest.TestCase):
 
 
 class TestActivation(unittest.TestCase):
-    def simulate(self, front=11, disabled=8, changed=False):
+    def simulate(self, front=11, disabled=8, changed=False, idle=60):
         focus = mock.Mock(policy_ok=True)
         focus.pid_of.return_value = 42
         focus.frontmost_identity.return_value = {'pid': front, 'bundle': 'test'}
@@ -72,7 +72,7 @@ class TestActivation(unittest.TestCase):
             stack.enter_context(mock.patch.object(lite, '_Focus', return_value=focus))
             stack.enter_context(mock.patch.object(lite, '_disabled_keyboard_taps',
                                                   return_value=disabled))
-            stack.enter_context(mock.patch.object(lite, 'host_idle_seconds', return_value=60))
+            stack.enter_context(mock.patch.object(lite, 'host_idle_seconds', return_value=idle))
             stack.enter_context(mock.patch.object(lite, 'load_remembered', return_value={}))
             for name in ('save_remembered', 'clear_left_front'):
                 stack.enter_context(mock.patch.object(lite, name))
@@ -83,6 +83,18 @@ class TestActivation(unittest.TestCase):
         if armed['ok']:
             self.assertEqual(armed['disabled_taps'], disabled)
         return focus, reply.call_args.args[0]
+
+    def test_recent_input_before_handoff_does_not_delay_delivery(self):
+        with mock.patch.object(lite.time, 'sleep', side_effect=AssertionError('unexpected idle wait')):
+            focus, result = self.simulate(idle=0.1)
+        self.assertTrue(result['ok'])
+        focus.activate.assert_called_once()
+
+    def test_new_input_during_handoff_still_stops_activation(self):
+        with mock.patch.object(lite.time, 'sleep', side_effect=AssertionError('unexpected idle wait')):
+            focus, result = self.simulate(idle=0)
+        self.assertEqual(result['stage'], 'interrupted')
+        focus.activate.assert_not_called()
 
     def test_background_client_needs_no_accessory_activation(self):
         focus, result = self.simulate()

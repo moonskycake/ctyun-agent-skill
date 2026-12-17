@@ -38,7 +38,7 @@ _IGNORE_OTHER_APPS = 2         # NSApplicationActivateIgnoringOtherApps
 _HID_STATE = 1                 # kCGEventSourceStateHIDSystemState
 _ANY_INPUT = 0xFFFFFFFF        # kCGAnyInputEventType
 
-DEFAULT_MIN_IDLE = 0.6         # user must have paused this long before we flip
+DEFAULT_MIN_IDLE = 0.0         # opted-in hand-offs ignore input before borrowing focus
 DEFAULT_WAIT_IDLE = 8.0        # give up waiting for the user to pause
 DEFAULT_FOCUS_TIMEOUT = 3.0    # per focus transition
 RESTORE_IDLE_WAIT = 2.0
@@ -862,16 +862,15 @@ def _helper_loop():
                     _reply({'ok': False, 'stage': 'tap_limit',
                             'detail': 'Client has %d disabled keyboard taps; pause automation' % disabled})
                     return
-                # Do not steal focus from someone who is typing right now.
-                deadline = time.time() + wait_idle
-                while time.time() < deadline:
-                    if host_idle_seconds() >= state['min_idle']:
-                        break
-                    time.sleep(0.1)
-                else:
-                    _reply({'ok': False, 'stage': 'busy_user',
-                            'detail': 'user kept interacting'})
-                    return
+                # Only callers requesting a quiet period wait for earlier input.
+                if state['min_idle'] > 0:
+                    deadline = time.time() + wait_idle
+                    while host_idle_seconds() < state['min_idle']:
+                        if time.time() >= deadline:
+                            _reply({'ok': False, 'stage': 'busy_user',
+                                    'detail': 'user kept interacting'})
+                            return
+                        time.sleep(0.1)
                 # snapshot only now: the user may have switched apps while we
                 # waited for idle
                 snapshot = focus.frontmost_identity()
