@@ -185,14 +185,11 @@ def _restore(orig, owned_text, owned_seqs):
 
 
 class _LiteClipboard:
-    """Borrow a single recoverable text item, never an unsnapshotted slot."""
+    """Borrow only a recoverable clipboard, preserving item order and raw data."""
 
     def __init__(self):
         self.snapshot = host_clipboard.snapshot()
-        if self.snapshot is None:
-            raise OSError('clipboard cannot be captured without loss')
-        if not host_clipboard.snapshot_is_safe_text(self.snapshot):
-            raise OSError('unsupported clipboard content')
+        host_clipboard.validate_snapshot(self.snapshot)
         self.seq = self.snapshot['seq']
         self.frame = None
         self.verified_reply = None
@@ -223,7 +220,14 @@ class _LiteClipboard:
             return False
         if clip_seq() != self.seq or get_text() != self.frame:
             return False
-        return host_clipboard.restore_snapshot(self.snapshot, self.seq)
+        try:
+            restored = host_clipboard.restore_snapshot(self.snapshot, self.seq)
+        except Exception:
+            restored = False
+        if not restored:
+            print('E_CLIPBOARD_RESTORE_FAILED: 未能恢复原剪贴板，请核对当前内容。不要重发任务。',
+                  file=sys.stderr)
+        return restored
 
 
 _CLIPBOARD_RETRY_HINT = (
@@ -233,7 +237,13 @@ _CLIPBOARD_RETRY_HINT = (
 
 
 def _lite_clipboard_refusal(detail):
-    return {'frame_written': False, 'detail': str(detail), 'hint': _CLIPBOARD_RETRY_HINT}
+    reason = 'E_CLIPBOARD_SNAPSHOT_FAILED'
+    if isinstance(detail, host_clipboard.ClipboardRefusal):
+        reason = detail.code
+    hint = _CLIPBOARD_RETRY_HINT
+    if reason == 'E_CLIPBOARD_CHANGED':
+        hint = '剪贴板刚发生变化，已保留新内容。本次未投递。'
+    return {'frame_written': False, 'reason': reason, 'hint': hint}
 
 
 # ------------------------------------------------------------------ framing
@@ -322,7 +332,7 @@ def _call(rid, payload, timeout=30, poll=0.2, clipboard=None):
             if clipboard is None:
                 clipboard = _LiteClipboard()
             if clip_seq() != clipboard.seq:
-                raise OSError('clipboard changed before focus hand-off')
+                raise host_clipboard.ClipboardRefusal('E_CLIPBOARD_CHANGED')
         except Exception as exc:
             return False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE', _lite_clipboard_refusal(exc)
         ok, data, meta = _call_lite(rid, frame, t, poll, write=clipboard.write)
@@ -649,7 +659,8 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
             err = data
             owned = meta.get('req_frame')
             sent = meta.get('frame_written', meta.get('wrote_seq') is not None)
-            meta = dict(meta, attempts=attempt + 1, request_id=rid, reason=data)
+            meta = dict(meta, attempts=attempt + 1, request_id=rid)
+            meta.setdefault('reason', data)
             if not sent:
                 break
             if not retryable or (_MAC_FOCUS_LITE and side_effect):
@@ -735,16 +746,16 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
         return Result(True, text, True, None, {'env': env}, status='ok')
     finally:
         try:
-            if not keep_clipboard:
-                if clipboard is not None:
-                    try:
-                        clipboard.restore()
-                    except Exception:
-                        pass  # best effort; a clipboard error must not replace the RPC result
-                elif not _MAC_FOCUS_LITE:
-                    restored = _restore(original, meta.get('resp_frame') or owned, _seqs(meta))
-                    if not restored and original is None:
-                        _clear_own_frame(meta)
+            if clipboard is not None:
+                # Lite borrows the Mac pasteboard even when guest input keeps its own clipboard.
+                try:
+                    clipboard.restore()
+                except Exception:
+                    pass  # Never replace the task outcome with a cleanup error.
+            elif not keep_clipboard and not _MAC_FOCUS_LITE:
+                restored = _restore(original, meta.get('resp_frame') or owned, _seqs(meta))
+                if not restored and original is None:
+                    _clear_own_frame(meta)
         finally:
             _LAST_CLIP_IO = time.monotonic()
             _release_lock()
@@ -967,6 +978,8 @@ def hello(force=False, timeout=20, max_age=300, expect=None):
         return (hs, []) if ok else (None, problems)
     r = run_ex('PI_HELLO', timeout=timeout)
     if not r.ok:
+        if r.err == 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE':
+            return None, ['E_NO_HELLO:' + r.err, r.meta.get('reason', 'E_CLIPBOARD_SNAPSHOT_FAILED')]
         detail = r.meta.get('reason', r.err)
         return None, ['E_NO_HELLO:%s' % (detail,)]
     body = r.text.strip()
@@ -1335,7 +1348,9 @@ if __name__ == '__main__':
     elif cmd == 'hello':
         hs, problems = hello(force=True)
         print('hello ok' if hs else 'hello FAILED', problems)
-        if 'E_NO_HELLO:E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE' in problems:
+        if 'E_CLIPBOARD_CHANGED' in problems:
+            print('剪贴板刚发生变化，已保留新内容。本次未投递。')
+        elif 'E_NO_HELLO:E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE' in problems:
             print(_CLIPBOARD_RETRY_HINT)
         print(json.dumps(hs, indent=2, ensure_ascii=False) if hs else '')
     elif cmd == 'key':

@@ -148,55 +148,53 @@ _CTYUN_REPLY_TYPES = frozenset((
 ))
 
 
-# Representations whose *content* we would lose if we only put text back.
-# Opaque private types (a clipboard manager's blob) are not in this list: they
-# are restored byte for byte from the snapshot like any other type.
-_MAC_CONTENT_TYPES = frozenset((
-    'public.file-url', 'public.url', 'com.apple.pasteboard.promised-file-url',
-    'NSFilenamesPboardType', 'public.rtf', 'public.html', 'public.png',
-    'public.tiff', 'public.jpeg', 'public.heic', 'com.compuserve.gif',
-    'com.apple.webarchive', 'public.vcard', 'public.calendar-event',
-))
-_MAC_TEXT_TYPES = frozenset((
-    'public.utf16-external-plain-text',
-    'public.utf8-plain-text', 'public.utf16-plain-text', 'public.text',
-    'com.apple.traditional-mac-plain-text', 'com.trolltech.anymime.text--plain',
-))
-
-
+# Budget all representations together: a single image can include both PNG and TIFF.
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _PROTECTED_TYPES = frozenset((
     'org.nspasteboard.ConcealedType', 'org.nspasteboard.TransientType',
-    'com.agilebits.onepassword', 'com.apple.pasteboard.promised-file-url',
+    'com.agilebits.onepassword', 'com.apple.is-remote-clipboard-placeholder',
+))
+_FILE_TYPES = frozenset((
+    'public.file-url', 'NSFilenamesPboardType', 'com.apple.finder.node',
+    'com.apple.pasteboard.security-scoped-resource',
 ))
 
 
-def snapshot_is_safe_text(snap):
-    """Rich text is eligible only with a plain representation and no attachments."""
+class ClipboardRefusal(OSError):
+    def __init__(self, code='E_CLIPBOARD_SNAPSHOT_FAILED'):
+        self.code = code
+        super().__init__(code)
+
+
+def _check_format(kind):
+    if kind in _PROTECTED_TYPES:
+        raise ClipboardRefusal('E_CLIPBOARD_PROTECTED')
+    if 'promise' in kind.lower():
+        raise ClipboardRefusal('E_CLIPBOARD_PROMISED')
+    if kind in _FILE_TYPES:
+        raise ClipboardRefusal('E_CLIPBOARD_FILE_REFERENCE')
+
+
+def _snapshot_items(snap):
+    if 'items' in snap:
+        return snap['items']
+    return [snap['types']] if snap['types'] else []
+
+
+def validate_snapshot(snap):
     if not snap or snap.get('seq') is None:
-        return False
-    kinds = {kind for kind, _ in snap['types']}
-    if kinds & _PROTECTED_TYPES:
-        return False
-    if snapshot_is_plain_text(snap):
-        return True
-    return bool(kinds & _MAC_TEXT_TYPES) and kinds <= _MAC_TEXT_TYPES | {'public.html', 'public.rtf'}
-
-
-def snapshot_is_plain_text(snap):
-    """True when the slot is empty or holds text plus opaque extras only.
-
-    Rich content (a file reference, an image, RTF) is refused even though the
-    snapshot could restore it: taking the slot for a plain-text round trip is
-    only worth the risk for text the user can re-copy in one gesture.
-    """
-    if not snap:
-        return False
-    kinds = [kind for kind, _raw in snap['types']]
-    if not kinds:
-        return True
-    if any(kind in _MAC_CONTENT_TYPES for kind in kinds):
-        return False
-    return any(kind in _MAC_TEXT_TYPES for kind in kinds)
+        raise ClipboardRefusal()
+    total = 0
+    for pairs in _snapshot_items(snap):
+        if not pairs:
+            raise ClipboardRefusal()
+        for kind, raw in pairs:
+            _check_format(kind)
+            if not isinstance(raw, bytes):
+                raise ClipboardRefusal()
+            total += len(raw)
+            if total > MAX_SNAPSHOT_BYTES:
+                raise ClipboardRefusal('E_CLIPBOARD_TOO_LARGE')
 
 
 class MacClipboard:
@@ -336,94 +334,105 @@ class MacClipboard:
                           args=(ctypes.c_char_p, ctypes.c_ulong),
                           values=(raw, len(raw)))
 
-    def snapshot(self):
-        """Capture every representation of the single pasteboard item.
+    def _item_formats(self, item):
+        types = self._send(item, 'types')
+        count = self._send(types, 'count', result=ctypes.c_ulong)
+        if not count:
+            raise ClipboardRefusal()
+        names = []
+        for index in range(count):
+            value = self._send(types, 'objectAtIndex:', args=(ctypes.c_ulong,), values=(index,))
+            name = self._send(value, 'UTF8String', result=ctypes.c_char_p)
+            if not name:
+                raise ClipboardRefusal()
+            kind = name.decode('utf-8')
+            _check_format(kind)
+            names.append(kind)
+        return names
 
-        -> {'seq': int, 'types': [(type, bytes), ...]} or None when the slot
-        cannot be restored losslessly (several items, promised/lazy data).
-        Restoring every type is what makes taking the clipboard safe: clearing
-        it would otherwise drop representations we never captured.
-        """
+    def snapshot(self):
+        """Capture ordered items. Never request any bytes before checking all type lists."""
         pool = self._pool()
         try:
             board = self._board()
             if not board:
-                return None
+                raise ClipboardRefusal()
             seq = self._send(board, 'changeCount', result=ctypes.c_long)
             items = self._send(board, 'pasteboardItems')
             count = self._send(items, 'count', result=ctypes.c_ulong)
-            if count > 1:
-                return None
-            pairs = []
-            if count == 1:
-                item = self._send(items, 'objectAtIndex:', args=(ctypes.c_ulong,), values=(0,))
-                types = self._send(item, 'types')
-                size = self._send(types, 'count', result=ctypes.c_ulong)
-                if not size:
-                    return None
-                names = []
-                for index in range(size):
-                    value = self._send(types, 'objectAtIndex:',
-                                       args=(ctypes.c_ulong,), values=(index,))
-                    raw_name = self._send(value, 'UTF8String', result=ctypes.c_char_p)
-                    if raw_name is None:
-                        return None
-                    kind = raw_name.decode('utf-8')
-                    if kind in _PROTECTED_TYPES:
-                        return None
-                    names.append(kind)
+            if not count:
+                types = self._send(board, 'types')
+                if self._send(types, 'count', result=ctypes.c_ulong):
+                    raise ClipboardRefusal()
+            layout = []
+            for index in range(count):
+                item = self._send(items, 'objectAtIndex:', args=(ctypes.c_ulong,), values=(index,))
+                layout.append((item, self._item_formats(item)))
+            captured = []
+            total = 0
+            for item, names in layout:
+                pairs = []
                 for kind in names:
                     data = self._send(item, 'dataForType:', args=(ctypes.c_void_p,),
                                       values=(self._string(kind),))
                     if not data:
-                        return None          # promised/lazy: cannot restore it
+                        raise ClipboardRefusal('E_CLIPBOARD_DATA_UNAVAILABLE')
                     length = self._send(data, 'length', result=ctypes.c_ulong)
+                    total += length
+                    if total > MAX_SNAPSHOT_BYTES:
+                        raise ClipboardRefusal('E_CLIPBOARD_TOO_LARGE')
                     ptr = self._send(data, 'bytes')
+                    if length and not ptr:
+                        raise ClipboardRefusal()
                     pairs.append((kind, ctypes.string_at(ptr, length) if length else b''))
-            else:
-                types = self._send(board, 'types')
-                if self._send(types, 'count', result=ctypes.c_ulong) != 0:
-                    return None
+                captured.append(pairs)
+            # Preflight native reconstruction before the original can be overwritten.
+            if captured and not self._build_items(captured):
+                raise ClipboardRefusal('E_CLIPBOARD_REBUILD_FAILED')
             if self._send(board, 'changeCount', result=ctypes.c_long) != seq:
-                return None
-            return {'seq': seq, 'types': pairs}
+                raise ClipboardRefusal('E_CLIPBOARD_CHANGED')
+            return {'seq': seq, 'items': captured, 'types': captured[0] if captured else []}
         finally:
             self._send(pool, 'drain', result=None)
 
+    def _build_items(self, items):
+        array = self._send(self._class('NSMutableArray'), 'array')
+        if not array:
+            return None
+        item_cls = self._class('NSPasteboardItem')
+        for pairs in items:
+            item = self._send(self._send(item_cls, 'alloc'), 'init')
+            if not item:
+                return None
+            try:
+                for kind, raw in pairs:
+                    if not self._send(item, 'setData:forType:', result=ctypes.c_byte,
+                                      args=(ctypes.c_void_p, ctypes.c_void_p),
+                                      values=(self._nsdata(raw), self._string(kind))):
+                        return None
+                self._send(array, 'addObject:', result=None, args=(ctypes.c_void_p,), values=(item,))
+            finally:
+                self._send(item, 'release', result=None)
+        return array
+
     def restore_snapshot(self, snap, expected_seq):
-        """Write every captured representation back; False if the slot moved."""
+        """Publish all items in one operation only if the slot still belongs to us."""
         if not snap or expected_seq is None:
             return False
         pool = self._pool()
         try:
             board = self._board()
-            if not board:
+            if not board or self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
                 return False
-            if self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
+            items = _snapshot_items(snap)
+            array = self._build_items(items)
+            if not array or self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
                 return False
-            if not snap['types']:
-                self._send(board, 'clearContents', result=ctypes.c_long)
+            self._send(board, 'clearContents', result=ctypes.c_long)
+            if not items:
                 return True
-            item_cls = self._class('NSPasteboardItem')
-            item = self._send(self._send(item_cls, 'alloc'), 'init')
-            if not item:
-                return False
-            try:
-                for kind, raw in snap['types']:
-                    if not self._send(item, 'setData:forType:', result=ctypes.c_byte,
-                                      args=(ctypes.c_void_p, ctypes.c_void_p),
-                                      values=(self._nsdata(raw), self._string(kind))):
-                        return False
-                array = self._send(self._class('NSArray'), 'arrayWithObject:',
-                                   args=(ctypes.c_void_p,), values=(item,))
-                # Creating rich representations can take time; recheck before clearing.
-                if not array or self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
-                    return False
-                self._send(board, 'clearContents', result=ctypes.c_long)
-                return bool(self._send(board, 'writeObjects:', result=ctypes.c_byte,
-                                       args=(ctypes.c_void_p,), values=(array,)))
-            finally:
-                self._send(item, 'release', result=None)
+            return bool(self._send(board, 'writeObjects:', result=ctypes.c_byte,
+                                   args=(ctypes.c_void_p,), values=(array,)))
         finally:
             self._send(pool, 'drain', result=None)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -254,10 +254,129 @@ class TestPackage(unittest.TestCase):
             board._send(board._board(), 'releaseGlobally', result=None)
             board._send(pool, 'drain', result=None)
 
-    def test_sensitive_and_attachment_types_are_refused(self):
-        for kind in ['org.nspasteboard.ConcealedType', 'public.file-url', 'public.png']:
-            snap = {'seq': 1, 'types': [('public.utf8-plain-text', b'text'), (kind, b'')]}
-            self.assertFalse(rpc.host_clipboard.snapshot_is_safe_text(snap))
+    @unittest.skipUnless(sys.platform == 'darwin', 'private macOS pasteboard')
+    def test_image_table_and_multiple_items_survive_handoff(self):
+        host = rpc.host_clipboard
+        board = host.MacClipboard('test-private-' + uuid.uuid4().hex)
+        pool = board._pool()
+        png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        image = [('public.png', png)]
+        table = [('public.utf8-plain-text', b'a\tb'), ('public.html', b'<table></table>'),
+                 ('com.example.sheet', b'\x00\xffdata'), ('com.example.empty', b'')]
+        try:
+            with patch.object(host, '_clipboard', board):
+                for items in [[image], [table], [table, image, table]]:
+                    with self.subTest(count=len(items), kind=items[0][0][0]):
+                        if len(items) == 1:
+                            seed = {'types': items[0]}
+                        else:
+                            seed = {'items': items, 'types': items[0]}
+                        self.assertTrue(board.restore_snapshot(seed, board.clip_seq()))
+                        before = board.snapshot()
+                        self.assertEqual(len(before['items']), len(items))
+                        for want, actual in zip(items, before['items']):
+                            for kind, value in want:
+                                self.assertEqual(dict(actual)[kind], value)
+                        clipboard = rpc._LiteClipboard()
+                        self.assertTrue(clipboard.write('request'))
+                        self.assertTrue(board.set_text('reply'))
+                        clipboard.observe_response({'resp_frame': 'reply', 'resp_seq': board.clip_seq()})
+                        self.assertTrue(clipboard.restore())
+                        self.assertEqual(board.snapshot()['items'], before['items'])
+                        clipboard = rpc._LiteClipboard()
+                        self.assertTrue(clipboard.write('request'))
+                        self.assertTrue(board.set_text('new user copy'))
+                        self.assertFalse(clipboard.restore())
+                        self.assertEqual(board.get_text(), 'new user copy')
+        finally:
+            board._send(board._board(), 'releaseGlobally', result=None)
+            board._send(pool, 'drain', result=None)
+
+    def test_protected_second_item_refuses_before_focus_without_logging_content(self):
+        self.fake_clipboard(self.make_identity(psk='off'))
+        for kind, reason in [('org.nspasteboard.ConcealedType', 'E_CLIPBOARD_PROTECTED'),
+                             ('public.file-url', 'E_CLIPBOARD_FILE_REFERENCE'),
+                             ('com.apple.pasteboard.promised-file-url', 'E_CLIPBOARD_PROMISED')]:
+            first = [('public.utf8-plain-text', b'ordinary')]
+            snap = {'seq': 1, 'types': first, 'items': [first, [(kind, b'not-for-logs')]]}
+            with patch.object(rpc.host_clipboard, 'snapshot', return_value=snap, create=True), \
+                 patch.object(rpc, '_MAC_FOCUS_LITE', True), \
+                 patch.object(rpc, '_call_lite') as send:
+                result = rpc.run_ex('PING')
+            send.assert_not_called()
+            self.assertEqual(result.meta['reason'], reason)
+            self.assertNotIn('not-for-logs', repr(result.meta))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'private macOS pasteboard')
+    def test_ping_preserves_native_items_with_simulated_peer(self):
+        import mac_focus_lite
+        host = rpc.host_clipboard
+        board = host.MacClipboard('test-private-' + uuid.uuid4().hex)
+        pool = board._pool()
+        items = [[('public.utf8-plain-text', b'first')], [('com.example.data', b'\x00second')]]
+
+        def deliver(frame, write, **kwargs):
+            self.assertTrue(write(frame))
+            request = wire.parse_req(board.get_text(), rpc.PSK)
+            self.assertEqual(request['b64'], 'PING')
+            self.assertTrue(board.set_text(wire.build_res(rpc.PSK, request['id'], b64('PONG'))))
+            session = Mock()
+            session.finish.return_value = {'restored': True}
+            return session
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(host, '_clipboard', board))
+                stack.enter_context(patch.object(rpc, '_MAC_FOCUS_LITE', True))
+                stack.enter_context(patch.object(rpc, '_acquire_lock', return_value=True))
+                stack.enter_context(patch.object(rpc, '_release_lock'))
+                stack.enter_context(patch.object(mac_focus_lite, 'begin_frame', side_effect=deliver))
+                stack.enter_context(patch.object(mac_focus_lite, 'mark_finished'))
+                self.assertTrue(board.restore_snapshot({'items': items}, board.clip_seq()))
+                before = board.snapshot()['items']
+                result = rpc.run_ex('PING', timeout=2, retries=0)
+                self.assertTrue(result.ok)
+                self.assertEqual(result.text, 'PONG')
+                self.assertEqual(board.snapshot()['items'], before)
+        finally:
+            board._send(board._board(), 'releaseGlobally', result=None)
+            board._send(pool, 'drain', result=None)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'private macOS pasteboard')
+    def test_native_refusals_do_not_replace_the_original(self):
+        host = rpc.host_clipboard
+        board = host.MacClipboard('test-private-' + uuid.uuid4().hex)
+        pool = board._pool()
+        try:
+            plain = [('public.utf8-plain-text', b'original')]
+            hidden = [('org.nspasteboard.ConcealedType', b'')]
+            self.assertTrue(board.restore_snapshot({'items': [plain, hidden]}, board.clip_seq()))
+            seq = board.clip_seq()
+            with patch.object(board, '_send', wraps=board._send) as calls:
+                with self.assertRaisesRegex(host.ClipboardRefusal, 'E_CLIPBOARD_PROTECTED'):
+                    board.snapshot()
+            self.assertFalse(any(call.args[1] == 'dataForType:' for call in calls.call_args_list))
+            self.assertEqual(board.clip_seq(), seq)
+            self.assertTrue(board.set_text('original'))
+            with patch.object(host, 'MAX_SNAPSHOT_BYTES', 4):
+                with self.assertRaisesRegex(host.ClipboardRefusal, 'E_CLIPBOARD_TOO_LARGE'):
+                    board.snapshot()
+            with patch.object(board, '_build_items', return_value=None):
+                with self.assertRaisesRegex(host.ClipboardRefusal, 'E_CLIPBOARD_REBUILD_FAILED'):
+                    board.snapshot()
+            self.assertEqual(board.get_text(), 'original')
+        finally:
+            board._send(board._board(), 'releaseGlobally', result=None)
+            board._send(pool, 'drain', result=None)
+
+    def test_hello_includes_specific_refusal_without_raw_data(self):
+        self.fake_clipboard(self.make_identity(psk='off'))
+        problem = rpc.host_clipboard.ClipboardRefusal('E_CLIPBOARD_PROTECTED')
+        with patch.object(rpc, '_MAC_FOCUS_LITE', True), \
+             patch.object(rpc.host_clipboard, 'snapshot', side_effect=problem, create=True):
+            identity, problems = rpc.hello(force=True)
+        self.assertIsNone(identity)
+        self.assertIn('E_CLIPBOARD_PROTECTED', problems)
 
     def test_zero_retry_read_uses_full_timeout(self):
         self.fake_clipboard(self.make_identity(psk='off'))
