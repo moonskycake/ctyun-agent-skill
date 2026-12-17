@@ -4,8 +4,16 @@
 
 ## 一次性准备
 
-云端需要 Python 3.9+、Chrome 或 Edge，以及 [Windows x64 程序](https://github.com/moonskycake/webget-rust/blob/8fee9ba69ae0977d23ac3645ffc2a6d431ca01f7/bin/webget.exe)。通过获准的文件传输方式放到下面的版本目录。已部署相同版本时不用重复复制。
+只需本仓库。把整个 `cloud-agent/` 目录复制到已授权的 Windows x64 云电脑，不要只复制其中的启动文件。需要已有的 Python 3.9+、Chrome 或 Edge，以及本地 NTFS 用户目录。在该目录打开 PowerShell：
 
+```powershell
+.\Setup-Webget.ps1 -Check  # 可选，只检查随包文件
+.\Setup-Webget.ps1         # 校验并复制，已安装相同版本时复用
+```
+
+Python 不在 PATH 时，传 `-Python 'C:\Tools\Python\python.exe'`。也可直接运行 `python.exe -I -B .\setup_webget.py`。两种方式均不联网，不启动 Agent 或浏览器，不更改系统配置。如果目标文件不一致，脚本会停止并保留原文件。
+
+- 本仓库提供 [webget.exe](../cloud-agent/webget/webget.exe)、[校验清单](../cloud-agent/webget/SHA256SUMS) 和[第三方许可](../cloud-agent/webget/THIRD_PARTY_NOTICES.txt)。来源为 [webget-rust 8fee9ba](https://github.com/moonskycake/webget-rust/tree/8fee9ba69ae0977d23ac3645ffc2a6d431ca01f7)，包含 Windows Server 2016 命名管道兼容。程序未做 Windows 代码签名，校验和不替代来源验证；若系统阻止运行，请联系管理员。
 - 路径：`%LOCALAPPDATA%\webget-cloud\wg-a3f3b1a18cd00ce1\webget.exe`
 - SHA256：`a3f3b1a18cd00ce17d78a7539924cf4aae9677accb136160e04890c488d75579`
 - 用 `Get-FileHash -Algorithm SHA256` 核对程序。版本目录使用摘要前 16 位，执行前校验完整文件摘要，避免误用不同版本。这不是 Agent 身份校验。

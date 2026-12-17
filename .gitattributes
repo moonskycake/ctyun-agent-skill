@@ -1,3 +1,6 @@
 * text=auto
 cloud-agent/agent.ps1 -text diff
 *.cmd text eol=crlf
+
+/cloud-agent/webget/webget.exe binary
+/cloud-agent/webget/SHA256SUMS text eol=lf

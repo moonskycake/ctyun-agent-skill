@@ -13,6 +13,14 @@
 - `Start-Agent.ps1`：语法检查、可选密钥加载与 STA 启动脚本
 - `Start-Agent.cmd`：批处理启动入口（透传参数至 `Start-Agent.ps1`）
 - `agent.sha256`：`agent.ps1` 的参考 SHA-256 值（仅在 `-Check` 时提示，不阻断启动）
+- `webget/`：随包提供的 Windows x64 浏览器程序、SHA256 清单和第三方许可。
+- `Setup-Webget.ps1` 和 `setup_webget.py`：只负责离线校验与复制浏览器程序。
+
+### 可选，准备浏览器批任务
+
+需要 64 位 Windows、Python 3.9+、Chrome 或 Edge 和本地 NTFS 目录。请保留整个 `cloud-agent` 目录结构，在该目录中运行一次 `.\Setup-Webget.ps1`。如果 Python 不在 PATH，使用 `.\Setup-Webget.ps1 -Python 'C:\Tools\Python\python.exe'`。仅检查随包文件可使用 `.\Setup-Webget.ps1 -Check`。也可以直接运行 `python.exe -I -B .\setup_webget.py`。
+
+脚本不联网、不修改 PATH、不覆盖冲突文件、不启动 Agent 或浏览器。已有相同版本时重复运行不会重写文件。浏览器操作示例见[批任务手册](../references/webget.md)。
 
 ## 3. 启动方式
 
