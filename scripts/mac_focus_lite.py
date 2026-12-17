@@ -38,7 +38,7 @@ _IGNORE_OTHER_APPS = 2         # NSApplicationActivateIgnoringOtherApps
 _HID_STATE = 1                 # kCGEventSourceStateHIDSystemState
 _ANY_INPUT = 0xFFFFFFFF        # kCGAnyInputEventType
 
-DEFAULT_MIN_IDLE = 0.0         # do not block on user activity
+DEFAULT_MIN_IDLE = 0.6         # user must have paused this long before we flip
 DEFAULT_WAIT_IDLE = 8.0        # give up waiting for the user to pause
 DEFAULT_FOCUS_TIMEOUT = 3.0    # per focus transition
 RESTORE_IDLE_WAIT = 2.0

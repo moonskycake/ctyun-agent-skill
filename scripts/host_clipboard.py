@@ -158,9 +158,28 @@ _MAC_CONTENT_TYPES = frozenset((
     'com.apple.webarchive', 'public.vcard', 'public.calendar-event',
 ))
 _MAC_TEXT_TYPES = frozenset((
+    'public.utf16-external-plain-text',
     'public.utf8-plain-text', 'public.utf16-plain-text', 'public.text',
     'com.apple.traditional-mac-plain-text', 'com.trolltech.anymime.text--plain',
 ))
+
+
+_PROTECTED_TYPES = frozenset((
+    'org.nspasteboard.ConcealedType', 'org.nspasteboard.TransientType',
+    'com.agilebits.onepassword', 'com.apple.pasteboard.promised-file-url',
+))
+
+
+def snapshot_is_safe_text(snap):
+    """Rich text is eligible only with a plain representation and no attachments."""
+    if not snap or snap.get('seq') is None:
+        return False
+    kinds = {kind for kind, _ in snap['types']}
+    if kinds & _PROTECTED_TYPES:
+        return False
+    if snapshot_is_plain_text(snap):
+        return True
+    return bool(kinds & _MAC_TEXT_TYPES) and kinds <= _MAC_TEXT_TYPES | {'public.html', 'public.rtf'}
 
 
 def snapshot_is_plain_text(snap):
@@ -340,6 +359,9 @@ class MacClipboard:
                 item = self._send(items, 'objectAtIndex:', args=(ctypes.c_ulong,), values=(0,))
                 types = self._send(item, 'types')
                 size = self._send(types, 'count', result=ctypes.c_ulong)
+                if not size:
+                    return None
+                names = []
                 for index in range(size):
                     value = self._send(types, 'objectAtIndex:',
                                        args=(ctypes.c_ulong,), values=(index,))
@@ -347,6 +369,10 @@ class MacClipboard:
                     if raw_name is None:
                         return None
                     kind = raw_name.decode('utf-8')
+                    if kind in _PROTECTED_TYPES:
+                        return None
+                    names.append(kind)
+                for kind in names:
                     data = self._send(item, 'dataForType:', args=(ctypes.c_void_p,),
                                       values=(self._string(kind),))
                     if not data:
@@ -375,22 +401,29 @@ class MacClipboard:
                 return False
             if self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
                 return False
-            self._send(board, 'clearContents', result=ctypes.c_long)
             if not snap['types']:
+                self._send(board, 'clearContents', result=ctypes.c_long)
                 return True
             item_cls = self._class('NSPasteboardItem')
             item = self._send(self._send(item_cls, 'alloc'), 'init')
             if not item:
                 return False
-            for kind, raw in snap['types']:
-                if not self._send(item, 'setData:forType:', result=ctypes.c_byte,
-                                  args=(ctypes.c_void_p, ctypes.c_void_p),
-                                  values=(self._nsdata(raw), self._string(kind))):
+            try:
+                for kind, raw in snap['types']:
+                    if not self._send(item, 'setData:forType:', result=ctypes.c_byte,
+                                      args=(ctypes.c_void_p, ctypes.c_void_p),
+                                      values=(self._nsdata(raw), self._string(kind))):
+                        return False
+                array = self._send(self._class('NSArray'), 'arrayWithObject:',
+                                   args=(ctypes.c_void_p,), values=(item,))
+                # Creating rich representations can take time; recheck before clearing.
+                if not array or self._send(board, 'changeCount', result=ctypes.c_long) != expected_seq:
                     return False
-            array = self._send(self._class('NSArray'), 'arrayWithObject:',
-                               args=(ctypes.c_void_p,), values=(item,))
-            return bool(self._send(board, 'writeObjects:', result=ctypes.c_byte,
-                                   args=(ctypes.c_void_p,), values=(array,)))
+                self._send(board, 'clearContents', result=ctypes.c_long)
+                return bool(self._send(board, 'writeObjects:', result=ctypes.c_byte,
+                                       args=(ctypes.c_void_p,), values=(array,)))
+            finally:
+                self._send(item, 'release', result=None)
         finally:
             self._send(pool, 'drain', result=None)
 

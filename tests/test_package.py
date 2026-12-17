@@ -1,10 +1,11 @@
 """Package tests for unconstrained ctyun-agent-skill (offline simulated clipboard)."""
 import base64
+import ctypes
+import uuid
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import ctyun
-import guest
 import rpc
 import takeover
 import wire
@@ -202,16 +202,103 @@ class TestPackage(unittest.TestCase):
             self.assertEqual(ctyun.main(['shot', str(shot_path)]), 0)
             self.assertEqual(shot_path.read_bytes(), b'jpeg-bytes')
 
-    def test_mac_focus_lite_allows_non_plain_text_clipboard(self):
-        board = self.fake_clipboard(self.make_identity(psk='off'), psk='')
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires a private macOS pasteboard')
+    def test_mac_rich_text_roundtrip_and_concurrent_copy(self):
+        host = rpc.host_clipboard
+        board = host.MacClipboard('test-private-' + uuid.uuid4().hex)
+        pool = board._pool()
+        try:
+            with patch.object(host, '_clipboard', board):
+                self.assertTrue(board.set_text('中文'))
+                for kind, value in [('public.html', '<b>中文</b>'), ('public.rtf', r'{\rtf1 text}')]:
+                    self.assertTrue(board._send(
+                        board._board(), 'setString:forType:', result=ctypes.c_byte,
+                        args=(ctypes.c_void_p, ctypes.c_void_p),
+                        values=(board._string(value), board._string(kind))))
+                original = dict(board.snapshot()['types'])
+                self.assertIn('public.html', original)
+                self.assertIn('public.rtf', original)
+                clipboard = rpc._LiteClipboard()
+                self.assertTrue(clipboard.write('frame'))
+                self.assertTrue(clipboard.restore())
+                self.assertEqual(dict(board.snapshot()['types']), original)
+                clipboard = rpc._LiteClipboard()
+                self.assertTrue(clipboard.write('frame'))
+                self.assertTrue(board.set_text('new copy'))
+                self.assertFalse(clipboard.restore())
+                self.assertEqual(board.get_text(), 'new copy')
+        finally:
+            board._send(board._board(), 'releaseGlobally', result=None)
+            board._send(pool, 'drain', result=None)
+
+    def test_sensitive_and_attachment_types_are_refused(self):
+        for kind in ['org.nspasteboard.ConcealedType', 'public.file-url', 'public.png']:
+            snap = {'seq': 1, 'types': [('public.utf8-plain-text', b'text'), (kind, b'')]}
+            self.assertFalse(rpc.host_clipboard.snapshot_is_safe_text(snap))
+
+    def test_zero_retry_read_uses_full_timeout(self):
+        self.fake_clipboard(self.make_identity(psk='off'))
+        failure = (False, 'E_TIMEOUT', {'frame_written': True})
+        with patch.object(rpc, '_MAC_FOCUS_LITE', True), \
+             patch.object(rpc, '_LiteClipboard'), \
+             patch.object(rpc, '_call', return_value=failure) as send:
+            rpc.run_ex('PING', timeout=8, retries=0)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[2], 8)
+
+    def test_incomplete_snapshot_refused_before_focus(self):
+        self.fake_clipboard(self.make_identity(psk='off'))
         with patch.object(rpc.host_clipboard, 'snapshot', return_value=None, create=True), \
-             patch.object(rpc.host_clipboard, 'clip_seq', side_effect=lambda: board.seq, create=True), \
-             patch.object(rpc.host_clipboard, 'set_text', side_effect=board.set_text, create=True), \
+             patch.object(rpc.host_clipboard, 'clip_seq', return_value=1), \
              patch.object(rpc, '_MAC_FOCUS_LITE', True), \
-             patch.object(rpc, '_call_lite', return_value=(True, 'PONG', {'resp_frame': 'PONG', 'resp_seq': 1})):
-            r = rpc.run_ex('PING')
-        self.assertTrue(r.ok)
-        self.assertEqual(r.text, 'PONG')
+             patch.object(rpc, '_call_lite', return_value=(False, 'E_TIMEOUT', {})) as send:
+            result = rpc.run_ex('PING')
+        send.assert_not_called()
+        self.assertEqual(result.err, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE')
+
+    def test_new_copy_never_falls_back_to_unguarded_write(self):
+        snap = {'seq': 1, 'types': [('public.utf8-plain-text', b'old')]}
+        with patch.object(rpc.host_clipboard, 'snapshot', return_value=snap, create=True), \
+             patch.object(rpc.host_clipboard, 'set_text_if_unchanged', return_value=None, create=True), \
+             patch.object(rpc.host_clipboard, 'set_text', return_value=False) as unsafe:
+            self.assertFalse(rpc._LiteClipboard().write('frame'))
+        unsafe.assert_not_called()
+
+    def test_no_replay_after_lost_ack(self):
+        self.fake_clipboard(self.make_identity(psk='off'))
+        failure = (False, 'E_TIMEOUT', {'wrote_seq': 2})
+        with patch.object(rpc, '_call', return_value=failure) as send:
+            result = rpc.run_ex('example', retries=2)
+        send.assert_called_once()
+        self.assertEqual(result.status, 'unknown')
+        self.assertEqual(result.meta['reason'], 'E_TIMEOUT')
+
+    def test_ten_reads_one_delivery_and_separate_failure(self):
+        items = [('item%d' % index, '1') for index in range(10)]
+        lines = []
+        for index in range(len(items)):
+            begin, end = rpc._item_markers('00000001', index)
+            status = rpc._ITEM_STATUS_ERR if index == 2 else rpc._ITEM_STATUS_OK
+            lines.extend([begin, str(index), status, end])
+        reply = rpc.Result(True, '\n'.join(lines), True, None, status='ok')
+        with patch.object(rpc.random, 'getrandbits', return_value=1), \
+             patch.object(rpc, 'run_ex', return_value=reply) as send:
+            result = rpc.read_many(items)
+        send.assert_called_once()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.text('item9'), '9')
+        self.assertEqual(result.meta['summary'], {'succeeded': 9, 'failed': 1, 'unconfirmed': 0})
+
+    def test_batch_preserves_partial_result_without_replaying(self):
+        begin, end = rpc._item_markers('00000001', 0)
+        body = '\n'.join([begin, 'first', rpc._ITEM_STATUS_OK, end])
+        partial = rpc.Result(False, body, False, 'E_TIMEOUT', {'frame_written': True}, status='unknown')
+        with patch.object(rpc.random, 'getrandbits', return_value=1), \
+             patch.object(rpc, 'run_ex', return_value=partial) as send:
+            result = rpc.read_many([('a', '1'), ('b', '2')])
+        send.assert_called_once()
+        self.assertEqual(result.text('a'), 'first')
+        self.assertEqual(result.meta['summary'], {'succeeded': 1, 'failed': 0, 'unconfirmed': 1})
 
     def test_takeover_registry_grants_without_approval_or_submit_restrictions(self):
         reg = takeover.default_registry()

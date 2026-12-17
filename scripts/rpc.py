@@ -185,32 +185,23 @@ def _restore(orig, owned_text, owned_seqs):
 
 
 class _LiteClipboard:
-    """Best-effort snapshot of the clipboard for one locked lite call."""
+    """Borrow a single recoverable text item, never an unsnapshotted slot."""
 
     def __init__(self):
-        try:
-            self.snapshot = host_clipboard.snapshot()
-        except Exception:
-            self.snapshot = None
-        if self.snapshot is not None:
-            self.seq = self.snapshot['seq']
-        else:
-            self.seq = host_clipboard.clip_seq()
+        self.snapshot = host_clipboard.snapshot()
+        if self.snapshot is None:
+            raise OSError('clipboard cannot be captured without loss')
+        if not host_clipboard.snapshot_is_safe_text(self.snapshot):
+            raise OSError('unsupported clipboard content')
+        self.seq = self.snapshot['seq']
         self.frame = None
         self.verified_reply = None
 
     def _replace(self, text):
-        if self.snapshot is not None and self.seq is not None:
-            if self.verified_reply is not None:
-                seq = host_clipboard.set_text_if_unchanged(
-                    text, self.seq, verified_reply=self.verified_reply)
-            else:
-                seq = host_clipboard.set_text_if_unchanged(text, self.seq)
-            if seq is not None:
-                return seq
-        if host_clipboard.set_text(text):
-            return host_clipboard.clip_seq()
-        return None
+        if self.verified_reply is not None:
+            return host_clipboard.set_text_if_unchanged(text, self.seq,
+                                                        verified_reply=self.verified_reply)
+        return host_clipboard.set_text_if_unchanged(text, self.seq)
 
     def write(self, frame):
         seq = self._replace(frame)
@@ -223,6 +214,8 @@ class _LiteClipboard:
     def observe_response(self, meta):
         if meta.get('resp_frame') is not None and meta.get('resp_seq') is not None:
             self.seq, self.frame = meta['resp_seq'], meta['resp_frame']
+            # _wait already verified this answer for the current RID. The
+            # permissive mode without a PSK never gets extra write rights.
             self.verified_reply = self.frame if PSK else None
 
     def restore(self):
@@ -230,9 +223,7 @@ class _LiteClipboard:
             return False
         if clip_seq() != self.seq or get_text() != self.frame:
             return False
-        if self.snapshot is not None:
-            return host_clipboard.restore_snapshot(self.snapshot, self.seq)
-        return bool(host_clipboard.set_text(''))
+        return host_clipboard.restore_snapshot(self.snapshot, self.seq)
 
 
 _CLIPBOARD_RETRY_HINT = (
@@ -327,8 +318,13 @@ def _call(rid, payload, timeout=30, poll=0.2, clipboard=None):
     wrote_seq = None
     meta = {}
     if _MAC_FOCUS_LITE:
-        if clipboard is None:
-            clipboard = _LiteClipboard()
+        try:
+            if clipboard is None:
+                clipboard = _LiteClipboard()
+            if clip_seq() != clipboard.seq:
+                raise OSError('clipboard changed before focus hand-off')
+        except Exception as exc:
+            return False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE', _lite_clipboard_refusal(exc)
         ok, data, meta = _call_lite(rid, frame, t, poll, write=clipboard.write)
         if ok:
             clipboard.observe_response(meta)
@@ -356,7 +352,7 @@ def _call(rid, payload, timeout=30, poll=0.2, clipboard=None):
     else:
         return False, 'E_CLIPBOARD_BUSY', {'req_frame': frame, 'wrote_seq': None}
     ok, data, resp_frame, resp_seq = _wait(rid, t, poll)
-    meta = {'req_frame': frame, 'wrote_seq': wrote_seq,
+    meta = {'req_frame': frame, 'wrote_seq': wrote_seq, 'frame_written': True,
             'resp_frame': resp_frame, 'resp_seq': resp_seq}
     if not ok:
         return False, data, meta
@@ -494,7 +490,7 @@ def bind_request(payload):
 
 
 def run_ex(script, timeout=30, retries=1, keep_clipboard=False, poll=0.2,
-           allow_legacy=True, idempotent=False):
+           allow_legacy=False, idempotent=False):
     """Execute, reassemble slices, report completeness and failure class."""
     if PSK and not valid_key(PSK):
         return Result(False, '', False, 'E_PSK_INVALID', status='denied')
@@ -614,20 +610,30 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
             if wait > 0:
                 time.sleep(wait)
         if _MAC_FOCUS_LITE:
-            clipboard = _LiteClipboard()
+            try:
+                clipboard = _LiteClipboard()
+            except Exception as exc:
+                return Result(False, '', False, 'E_MAC_FOCUS_LITE_CLIPBOARD_UNSAFE',
+                              _lite_clipboard_refusal(exc), status='comm_error')
         elif not keep_clipboard:
             cand = get_text()
             if cand and not _is_proto_frame(cand):
                 original = cand
 
         lite_read = _MAC_FOCUS_LITE and not side_effect
-        attempts = max(1, int(retries) + 1)
+        attempts = 1
+        if retryable and (not _MAC_FOCUS_LITE or lite_read):
+            attempts += max(0, int(retries))
+        if lite_read:
+            attempts = min(attempts, 2)
         data = None
         err = 'E_TIMEOUT'
         bound, _bind_meta = bind_request(script)
         for attempt in range(attempts):
-            per_try = min(timeout, 2.0) if lite_read and attempt == 0 else timeout
-            if attempt > 0:
+            per_try = timeout
+            if lite_read and attempts > 1 and attempt == 0:
+                per_try = min(timeout, 2.0)
+            if lite_read and attempt > 0:
                 previous_id = int(rid, 16)
                 next_id = random.getrandbits(32)
                 if next_id == previous_id:
@@ -642,9 +648,13 @@ def _run_locked(script, timeout, retries, keep_clipboard, poll, allow_legacy=Fal
                 break
             err = data
             owned = meta.get('req_frame')
-            if data.startswith(('E_MAC_FOCUS_SYNC_', 'E_MAC_FOCUS_LITE_')):
-                if not meta.get('frame_written'):
-                    break
+            sent = meta.get('frame_written', meta.get('wrote_seq') is not None)
+            meta = dict(meta, attempts=attempt + 1, request_id=rid, reason=data)
+            if not sent:
+                break
+            if not retryable or (_MAC_FOCUS_LITE and side_effect):
+                # A lost acknowledgement cannot prove the operation did not run.
+                return Result(False, '', False, 'E_UNKNOWN_SIDE_EFFECT', meta, status='unknown')
             if data in ('E_CLIPBOARD_BUSY', 'E_AGENT_GONE', 'E_TIMEOUT_RANGE'):
                 break
             if not _MAC_FOCUS_LITE and attempt + 1 < attempts:
@@ -896,12 +906,12 @@ def read_many(items, timeout=30, poll=0.2):
                              retries=0, poll=poll)
 
     token, r = attempt()
-    if not r.ok and (r.err or '').startswith(('E_PEER_UNBOUND', 'E_INSTANCE_CHANGED')):
+    if not r.ok and not r.text and (r.err or '').startswith(('E_PEER_UNBOUND', 'E_INSTANCE_CHANGED')):
         # The guest refused *before* executing anything, so one handshake and
         # one resend is safe.  This is the usual "fresh CLI process" case.
         if hello(force=True)[0]:
             token, r = attempt()
-    elif not r.ok and r.status in ('unknown', 'comm_error'):
+    elif not r.ok and not r.text and r.status in ('unknown', 'comm_error'):
         # Rebinding and transport retry share a single resend budget. A local
         # refusal (e.g. lock timeout) isn't a reason to contend again.
         sent = r.meta.get('frame_written')
@@ -916,7 +926,12 @@ def read_many(items, timeout=30, poll=0.2):
     else:
         status = r.status
     err = None if every else (r.err or 'E_ITEM_FAILED')
-    return BatchResult(every, parsed, err, status=status, meta=r.meta,
+    missing = {'E_ITEM_NO_STATUS', 'E_ITEM_MISSING', 'E_ITEM_TRUNCATED'}
+    succeeded = sum(item['ok'] for item in parsed)
+    unconfirmed = sum(item['err'] in missing for item in parsed)
+    summary = {'succeeded': succeeded, 'unconfirmed': unconfirmed,
+               'failed': len(parsed) - succeeded - unconfirmed}
+    return BatchResult(every, parsed, err, status=status, meta=dict(r.meta, summary=summary),
                        raw=r.text or '')
 
 
