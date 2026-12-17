@@ -111,9 +111,15 @@ def host_idle_seconds():
     return float(lib.CGEventSourceSecondsSinceLastEventType(_HID_STATE, _ANY_INPUT))
 
 
-# Eight disabled keyboard taps were observed during normal use on this Mac.
-# This is a conservative stop budget, not a macOS performance threshold.
-MAX_DISABLED_KEYBOARD_TAPS = 64
+# Client policy, not a macOS performance limit. Keep the previous stop point as a warning.
+WARN_DISABLED_KEYBOARD_TAPS = 64
+MAX_DISABLED_KEYBOARD_TAPS = 128
+
+
+def _warn_keyboard_taps(count):
+    if count >= WARN_DISABLED_KEYBOARD_TAPS:
+        print(f'天翼客户端已禁用的键盘监听数为 {count}，达到 {MAX_DISABLED_KEYBOARD_TAPS} 时停止投递。',
+              file=sys.stderr)
 
 
 class _TapInfo(ctypes.Structure):
@@ -289,6 +295,7 @@ def _deliver(session, frame, write, bundle_id, min_idle, wait_idle,
         raise FocusLiteError(stage, frame_written=False,
                              detail=(reply or {}).get('detail', 'helper did not arm'))
 
+    _warn_keyboard_taps(reply.get('disabled_taps', 0))
     session.target_pid = reply.get('target_pid')
     session.previous = reply.get('previous') or {}
 
@@ -906,7 +913,7 @@ def _helper_loop():
                             'detail': 'accessory did not become frontmost'})
                     return
                 _reply({'ok': True, 'stage': 'armed', 'self_pid': me,
-                        'target_pid': focus.pid_of(target),
+                        'disabled_taps': disabled, 'target_pid': focus.pid_of(target),
                         'previous': state['previous']})
             elif op == 'activate':
                 target = state['target']

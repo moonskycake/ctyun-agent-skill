@@ -79,6 +79,9 @@ class TestActivation(unittest.TestCase):
             reply = stack.enter_context(mock.patch.object(lite, '_reply'))
             lite._helper_loop()
         focus.release_apps.assert_called_once()
+        armed = reply.call_args_list[0].args[0]
+        if armed['ok']:
+            self.assertEqual(armed['disabled_taps'], disabled)
         return focus, reply.call_args.args[0]
 
     def test_background_client_needs_no_accessory_activation(self):
@@ -109,6 +112,17 @@ class TestActivation(unittest.TestCase):
         focus, result = self.simulate(changed=True)
         self.assertEqual(result['stage'], 'interrupted')
         focus.activate.assert_not_called()
+
+    def test_tap_warning_and_stop_boundaries(self):
+        self.assertEqual(lite.MAX_DISABLED_KEYBOARD_TAPS, 128)
+        for count in (63, 64, 127):
+            with self.subTest(count=count):
+                focus, result = self.simulate(disabled=count)
+                self.assertTrue(result['ok'])
+                focus.activate.assert_called_once()
+                with mock.patch.object(sys, 'stderr', io.StringIO()) as output:
+                    lite._warn_keyboard_taps(count)
+                self.assertEqual(bool(output.getvalue()), count >= 64)
 
     def test_stop_before_arming_at_tap_limit(self):
         focus, result = self.simulate(front=42, disabled=lite.MAX_DISABLED_KEYBOARD_TAPS)

@@ -69,6 +69,9 @@ class FakeClipboard:
             elif 'IMG_B64:' in script:
                 body = 'IMG_B64:' + b64('jpeg-bytes')
                 trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
+            elif 'CTYUN_AGENT_OK|' in script and '$PSVersionTable.PSVersion' in script:
+                body = 'CTYUN_AGENT_OK|5.1.123.4'
+                trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
             elif script.strip() == "'CTYUN_AGENT_OK'":
                 body = 'CTYUN_AGENT_OK'
                 trailer = wire.build_envelope(inst=self.identity['instance'], total=wire.units(body))
@@ -168,6 +171,26 @@ class TestPackage(unittest.TestCase):
         self.out.seek(0)
         self.assertEqual(ctyun.main(['key', 'enter']), 0)
         self.assertEqual(json.loads(self.out.getvalue())['status'], 'injected_unverified')
+
+    def test_runtime_check_uses_only_one_delivery_after_hello(self):
+        board = self.fake_clipboard(self.make_identity(psk='off'))
+        self.assertEqual(ctyun.main(['check', '--runtime']), 0)
+        result = json.loads(self.out.getvalue())
+        self.assertEqual(result['text'], 'CTYUN_AGENT_OK')
+        self.assertEqual(result['powershell'], '5.1.123.4')
+        self.assertEqual(len(board.received), 2)
+        self.assertEqual(board.received[0], 'PI_HELLO')
+        self.assertEqual(board.text, 'original plain text')
+
+    def test_runtime_check_refuses_malformed_or_incomplete_result(self):
+        for body in ('CTYUN_AGENT_OK', 'OTHER|5.1', 'CTYUN_AGENT_OK|bad', 'CTYUN_AGENT_OK|5.1\nextra'):
+            with self.subTest(body=body):
+                result = rpc.Result(True, body, True, None, status='ok')
+                with patch.object(ctyun, 'connect', return_value={}), \
+                     patch.object(rpc, 'run_ex', return_value=result) as send:
+                    self.assertEqual(ctyun.main(['check', '--runtime']), 2)
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.kwargs['retries'], 0)
 
     def test_psk_mode_signs_and_verifies_when_configured(self):
         self.write_config()

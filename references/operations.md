@@ -6,6 +6,8 @@ macOS 宿主机在需要通过焦点切换触发剪贴板同步时，可在子�
 
 `--mac-focus-lite` 默认等待本机输入暂停 0.6 秒。支持能完整快照的单项纯文本，以及附有纯文本的 HTML、RTF 组合。文件、图片、多项内容、已识别的保密标记或快照失败会阻止投递。检测到用户新复制的内容时不再覆盖。其他投递模式不提供同样的多格式保护。
 
+`--mac-focus-lite` 在投递前检查天翼客户端已禁用的键盘监听数。64 至 127 时在标准错误输出提醒，达到 128 时在写剪贴板前停止。这个数是客户端保护策略，不代表系统容量。若持续升高，请先暂停自动化。
+
 `rpc.run_ex()` 默认要求结构化响应。普通脚本已经投递但回执丢失时返回 `unknown`，不自动重发。请先核实实际结果。`meta` 中的 `request_id`、`attempts` 和 `reason` 可用于对照通信错误，不能据此判定业务成功。不要记录完整 `meta`，其中可能包含剪贴板内容。
 
 只读的 `rpc.read_many()` 最多合并 32 项，脚本合计不超过 30000 个 UTF-16 单元。收到部分结果时保留已完成项，不重发整批。`meta['summary']` 分别统计成功、失败和未确认项。调用方负责保证所有子项只读，不要把提交或写入操作放进批次。
@@ -17,6 +19,7 @@ macOS 宿主机在需要通过焦点切换触发剪贴板同步时，可在子�
 | `keygen` | 生成 64 位十六进制 PSK（支持非交互输出）。 | `ctyun.py keygen` |
 | `configure` | 保存宿主机配置，支持 `--host`、`--user`、`--key`、`--no-key`（自动覆盖已有文件）。 | `ctyun.py configure --no-key` |
 | `hello` | 与云端 Agent 握手并返回对端信息。 | `ctyun.py hello` |
+| `check --runtime` | 一次握手后，用一次固定的只读请求同时核对连通性和 PowerShell 版本（`powershell` 字段）。 | `ctyun.py --mac-focus-lite check --runtime` |
 | `check` | 执行往返连通性检测（返回 `CTYUN_AGENT_OK`）。 | `ctyun.py check` |
 | `exec` | 在云电脑执行任意 PowerShell（支持位置参数、`--script`、`--file`、`--timeout`）。 | `ctyun.py exec "Get-Date"` |
 | `webget` | 云端独立浏览器、表格与截图，详见[批任务手册](webget.md)。 | `ctyun.py webget ps` |

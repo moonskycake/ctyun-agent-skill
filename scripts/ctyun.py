@@ -168,7 +168,9 @@ def make_parser():
     setup.add_argument('--no-key', action='store_true')
 
     sub.add_parser('hello', help='handshake with cloud desktop')
-    sub.add_parser('check', help='run a fixed round trip check')
+    check = sub.add_parser('check', help='run a fixed round trip check')
+    check.add_argument('--runtime', action='store_true',
+                       help='also verify PowerShell version in the same round trip')
 
     ex = sub.add_parser('exec', help='execute PowerShell script on cloud desktop')
     ex.add_argument('script', nargs='?', default=None)
@@ -322,7 +324,10 @@ def run(args):
         return 0
 
     if args.command == 'check':
-        result = rpc.run_ex("'CTYUN_AGENT_OK'", retries=0)
+        script = "'CTYUN_AGENT_OK'"
+        if args.runtime:
+            script = "'CTYUN_AGENT_OK|' + $PSVersionTable.PSVersion.ToString()"
+        result = rpc.run_ex(script, retries=0)
     elif args.command == 'exec':
         script = args.script_opt or args.script
         if args.script_file:
@@ -368,6 +373,12 @@ def run(args):
         if detail:
             raise SetupError('%s: %s (%s)' % (result.status, code, detail))
         raise SetupError('%s: %s' % (result.status, code))
+    if args.command == 'check' and args.runtime:
+        match = re.fullmatch(r'CTYUN_AGENT_OK\|([0-9]+(?:\.[0-9]+){1,3})', result.text.strip())
+        if not match:
+            raise SetupError('E_ROUND_TRIP: invalid runtime response')
+        emit({'ok': True, 'peer': peer, 'text': 'CTYUN_AGENT_OK', 'powershell': match.group(1)})
+        return 0
     if args.command == 'check' and result.text.strip() != 'CTYUN_AGENT_OK':
         raise SetupError('E_ROUND_TRIP: unexpected marker')
     emit({'ok': True, 'peer': peer, 'text': result.text})
