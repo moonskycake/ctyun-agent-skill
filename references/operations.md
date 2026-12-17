@@ -12,6 +12,7 @@ macOS 宿主机在需要通过焦点切换触发剪贴板同步时，可在子�
 | `hello` | 与云端 Agent 握手并返回对端信息。 | `ctyun.py hello` |
 | `check` | 执行往返连通性检测（返回 `CTYUN_AGENT_OK`）。 | `ctyun.py check` |
 | `exec` | 在云电脑执行任意 PowerShell（支持位置参数、`--script`、`--file`、`--timeout`）。 | `ctyun.py exec "Get-Date"` |
+| `webget` | 云端独立浏览器、表格与截图，详见[批任务手册](webget.md)。 | `ctyun.py webget ps` |
 | `windows` | 列出云电脑可见顶层窗口（`hwnd`、`pid`、`ProcessName`、`title`）。 | `ctyun.py windows` |
 | `processes` | 列出运行中进程（支持 `--top`、`--sort`）。 | `ctyun.py processes --top 20` |
 | `foreground` | 查看前台窗口或指定 `--title`/`--hwnd` 的窗口详情与焦点控件。 | `ctyun.py foreground` |

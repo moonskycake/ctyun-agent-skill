@@ -1,6 +1,6 @@
 ---
 name: ctyun-agent-skill
-description: 通过官方天翼云电脑桌面客户端剪贴板通道，直接调用云电脑 Agent 执行 PowerShell、窗口检查、UI 自动化、输入粘贴、按键、文件读写与截图等全部操作。
+description: 通过官方天翼云电脑桌面客户端剪贴板通道，直接调用云电脑 Agent 执行 PowerShell、窗口检查、UI 自动化、输入粘贴、按键、文件读写、截图与 webget 独立浏览器批任务。
 ---
 
 # ctyun-agent-skill 调用规范
@@ -32,3 +32,7 @@ description: 通过官方天翼云电脑桌面客户端剪贴板通道，直接�
   - 默认自动将目标窗口切到前台（如需保持当前焦点不切换，可传入 `--no-focus` / `focus=False`）；
   - 发送 `Enter`（`0x0D`）与普通按键一致，无需单独 `submit_key` 授权。
 - 远端实例重启（`instance` 变化）或脚本改动（`agent.ps1` 哈希变化）时自动衔接，不再阻断执行。
+
+## 5. 云电脑浏览器
+
+云端网页操作优先查看 `references/webget.md`，用 `scripts/ctyun.py webget` 在独立无窗口浏览器运行。`run` 执行一次性 JSON 计划，`open`、`batch`、`doctor`、`close` 和 `ps` 管理临时会话。沿用现有连接模式，无需额外配对。只操作已授权页面，表格直接返回 JSON，交互步骤需 `--allow-input`。异常时先检查 `completed` 与 `failedStep`，不要盲目重试。

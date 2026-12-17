@@ -10,6 +10,8 @@ import re
 import secrets
 import sys
 
+import cloud_webget
+
 
 CLOUD_DIR = Path(__file__).resolve().parents[1] / 'cloud-agent'
 HEX64 = re.compile(r'[0-9a-fA-F]{64}')
@@ -174,6 +176,7 @@ def make_parser():
     ex.add_argument('--file', dest='script_file', default=None)
     ex.add_argument('--timeout', type=int, default=60)
 
+    cloud_webget.add_commands(sub)
     sub.add_parser('windows', help='list visible cloud windows')
 
     ps = sub.add_parser('processes', help='list running processes on cloud desktop')
@@ -277,6 +280,14 @@ def run(args):
 
     import guest
     import rpc
+
+    if args.command == 'webget':
+        try:
+            result = cloud_webget.run(args)
+        except (ValueError, KeyError, TypeError) as error:
+            raise SetupError(str(error)) from error
+        emit(result)
+        return int(result.get('success') is False)
 
     if args.command == 'stop':
         ok, msg = rpc.stop()

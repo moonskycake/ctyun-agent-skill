@@ -59,7 +59,11 @@
   python3 -B scripts/ctyun.py --mac-focus-lite exec "Get-Date"
   ```
 
-## 5. 离线测试
+## 5. 独立浏览器批任务
+
+`ctyun.py webget` 支持 `run`、`open`、`batch`、`doctor`、`close` 和 `ps`。它复用现有连接方式，在云端隔离浏览器中运行 JSON 计划，返回页面、表格或 PNG，不需要新增身份配置。云端另需 Python 和 Windows 版 webget。参见[部署与批任务示例](references/webget.md)。
+
+## 6. 离线测试
 运行基于内存模拟剪贴板的单元测试：
 ```bash
 python -B -m unittest discover -s tests -v
